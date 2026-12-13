@@ -16,3 +16,5 @@ supersede by adding a new one.
 - ADR-0011: Corpus local review workbench [Proposed; independent review required]
 
 - ADR-0012: Local document discovery and requirements candidate search [Proposed]
+
+- ADR-0013: Explicit local document project snapshots [Proposed]
