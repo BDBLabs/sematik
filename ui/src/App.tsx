@@ -1,6 +1,7 @@
 // src/App.tsx — main layout with tab navigation
 import React, { useEffect, useState } from "react";
 import { health } from "./api";
+import KnowledgeLibrary from "./components/KnowledgeLibrary";
 import CorpusWorkbench from "./components/CorpusWorkbench";
 import DataUpload from "./components/DataUpload";
 import Profiler from "./components/Profiler";
@@ -11,7 +12,7 @@ import Reconciler from "./components/Reconciler";
 import EntropyPane from "./components/EntropyPane";
 import CandidateRelationships from "./components/CandidateRelationships";
 
-type Tab = "corpus" | "upload" | "profile" | "mapping" | "compile" | "execute" | "reconcile" | "entropy" | "candidates";
+type Tab = "library" | "corpus" | "upload" | "profile" | "mapping" | "compile" | "execute" | "reconcile" | "entropy" | "candidates";
 
 const TABS: { id: Tab; label: string; desc: string }[] = [
   { id: "upload", label: "Data Upload", desc: "Upload source rows or load the fixture" },
@@ -49,6 +50,7 @@ export default function App() {
       </header>
 
       <div className="md:flex min-h-[calc(100vh-85px)]"><nav aria-label="Workspace navigation" className="bg-slate-950 border-b md:border-b-0 md:border-r border-slate-700 p-3 flex md:flex-col md:w-56 md:shrink-0 overflow-x-auto gap-1">
+        <button onClick={() => setTab("library")} className={`px-3 py-3 text-left rounded font-semibold border-l-2 ${tab === "library" ? "border-teal-400 text-teal-300 bg-teal-950/40" : "border-transparent text-slate-400"}`}>Document library</button>
         <button onClick={() => setTab("corpus")} className={`px-3 py-3 text-left rounded font-semibold border-l-2 ${tab === "corpus" ? "border-teal-400 text-teal-300 bg-teal-950/40" : "border-transparent text-slate-400"}`}>Corpus</button>
         <span className="md:mt-5 self-center md:self-start text-xs text-slate-400 px-3 whitespace-nowrap">CONVERSION</span>
         {TABS.map((t) => (
@@ -69,7 +71,8 @@ export default function App() {
 
       <main className="p-4 md:p-8 max-w-screen-2xl mx-auto w-full min-w-0">
         <div hidden={tab !== "corpus"}><CorpusWorkbench /></div>
-        {tab !== "corpus" && <p className="text-sm text-slate-400 mb-5">Conversion tools require a configured server identity provider. API reachability does not imply authorization.</p>}
+        <div hidden={tab !== "library"}><KnowledgeLibrary /></div>
+        {tab !== "corpus" && tab !== "library" && <p className="text-sm text-slate-400 mb-5">Conversion tools require a configured server identity provider. API reachability does not imply authorization.</p>}
         {tab === "upload" && <DataUpload rows={rows} setRows={setRows} />}
         {tab === "profile" && <Profiler rows={rows} results={profileResults} setResults={setProfileResults} />}
         {tab === "mapping" && (

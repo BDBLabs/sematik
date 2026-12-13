@@ -14,3 +14,5 @@ supersede by adding a new one.
 - ADR-0009: Institutional understanding foundation [Accepted by owner directive 2026-11-27; owner product direction recorded separately]
 
 - ADR-0011: Corpus local review workbench [Proposed; independent review required]
+
+- ADR-0012: Local document discovery and requirements candidate search [Proposed]
