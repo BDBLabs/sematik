@@ -5,8 +5,8 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   const opts: RequestInit = {
     headers: { "Content-Type": "application/json" },
   };
-  if (body !== undefined) opts.method = "POST"; opts.body = JSON.stringify(body);
-  if (!opts.method && !opts.body) opts.method = "GET";
+  if (body !== undefined) { opts.method = "POST"; opts.body = JSON.stringify(body); }
+  else { opts.method = "GET"; }
   const r = await fetch(`${BASE}${path}`, opts);
   if (!r.ok) {
     const txt = await r.text();

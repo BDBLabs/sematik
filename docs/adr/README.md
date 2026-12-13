@@ -12,3 +12,5 @@ supersede by adding a new one.
 - ADR-0007: Shadow portable CI (Dagger + Woodpecker) [Accepted by owner directive 2026-11-27]
 - ADR-0008: Control store and approval records [Accepted by owner directive 2026-11-27]
 - ADR-0009: Institutional understanding foundation [Accepted by owner directive 2026-11-27; owner product direction recorded separately]
+
+- ADR-0011: Corpus local review workbench [Proposed; independent review required]
