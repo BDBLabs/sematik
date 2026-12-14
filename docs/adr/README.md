@@ -20,3 +20,5 @@ supersede by adding a new one.
 - ADR-0013: Explicit local document project snapshots [Proposed]
 
 - ADR-0014: Owner-scoped server project snapshots [Proposed]
+
+- ADR-0015: Restricted preview project access [Proposed]

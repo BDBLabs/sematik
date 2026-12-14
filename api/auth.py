@@ -28,8 +28,9 @@ class IdentityProvider(Protocol):
 
 
 def get_identity_provider() -> IdentityProvider | None:
-    """No production provider is configured in PR 1: protected routes deny."""
-    return None
+    """Only explicitly configured, expiring preview owner access is supported."""
+    from api.preview_identity import configured_preview_provider
+    return configured_preview_provider()
 
 
 def _audit(request: Request, *, result: str, reason: str,
