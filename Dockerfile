@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 
 # ---- Stage 1: Build the React frontend ----
-FROM node:20-alpine AS ui-builder
+FROM node:22-alpine AS ui-builder
 WORKDIR /app/ui
 COPY ui/package.json ui/package-lock.json* ./
-RUN npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY ui/src/ ./src/
-COPY ui/index.html ui/vite.config.ts ui/tsconfig.json ./
+COPY ui/index.html ui/vite.config.ts ui/tsconfig.json ui/tailwind.config.js ui/postcss.config.js ./
 RUN npm run build
 
 # ---- Stage 2: Python backend with uvicorn ----
@@ -22,7 +22,7 @@ COPY pyproject.toml ./
 COPY src/ ./src/
 COPY tests/fixtures/ ./tests/fixtures/
 COPY api/ ./api/
-RUN pip install --no-cache-dir -e ".[api]"
+RUN pip install --no-cache-dir -e ".[api,postgres]"
 
 # Copy built UI from the frontend stage
 COPY --from=ui-builder /app/ui/dist/ /app/ui/dist/

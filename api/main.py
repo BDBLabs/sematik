@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from api.auth import authorize_resource, require_action
+from api.projects import router as project_router
 from sematik.access import Principal, ResourceScope
 from sematik.compiler import (
     CompilationError,
@@ -233,7 +234,7 @@ _allowed_origins = tuple(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(_allowed_origins),
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -546,6 +547,16 @@ def fixture_demo_steps() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Frontend static mount (built React app, served from same container)
 # ---------------------------------------------------------------------------
+
+@app.middleware("http")
+async def project_cache_policy(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/api/v1/projects" or request.url.path.startswith("/api/v1/projects/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+app.include_router(project_router)
 
 UI_STATIC = pathlib.Path(__file__).resolve().parent.parent / "ui" / "dist"
 if UI_STATIC.exists():
