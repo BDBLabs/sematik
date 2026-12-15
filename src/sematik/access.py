@@ -40,10 +40,24 @@ class ResourceScope:
 # No catch-all administrator role. A verified identity receives only the
 # operations explicitly assigned to its role by the deployment policy.
 ROLE_ACTIONS: dict[str, frozenset[str]] = {
-    "analyst": frozenset({"discovery:analyze", "conversion:plan", "conversion:reconcile"}),
+    "analyst": frozenset({
+        "discovery:analyze", "conversion:plan", "conversion:reconcile",
+        "corpus:read", "document:read", "analysis:read", "analysis:run",
+    }),
     "conversion_operator": frozenset({"conversion:execute"}),
-    "tenant_reader": frozenset({"tenant:read"}),
-    "project_owner": frozenset({"project:manage"}),
+    "tenant_reader": frozenset({
+        "tenant:read", "corpus:read", "document:read", "analysis:read",
+    }),
+    "reviewer": frozenset({
+        "corpus:read", "document:read", "analysis:read", "analysis:review",
+    }),
+    "document_owner": frozenset({
+        "document:manage", "document:read", "analysis:run", "analysis:read",
+    }),
+    "project_owner": frozenset({
+        "project:manage", "document:manage", "document:read",
+        "analysis:run", "analysis:read", "corpus:read",
+    }),
 }
 
 

@@ -10,9 +10,13 @@ Run locally:  uvicorn api.main:app --reload --port 8000
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import sys
+import tempfile
+import time
+import uuid
 from typing import Annotated, Any
 
 # Ensure src/ is on sys.path when running under Vercel's Python serverless
@@ -20,15 +24,18 @@ try:
     _src = pathlib.Path(__file__).resolve().parent.parent / "src"
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
-except Exception:  # pragma: no cover
-    pass
+except Exception:  # noqa: BLE001, S110 - sys.path setup is best-effort at import time
+    pass  # pragma: no cover
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from api.auth import authorize_resource, require_action
+from api.auth_routes import router as auth_router
+from api.documents import router as document_router
 from api.projects import router as project_router
 from sematik.access import Principal, ResourceScope
 from sematik.compiler import (
@@ -223,6 +230,52 @@ app = FastAPI(
     version="0.0.1",
 )
 
+_OPS_LOG = logging.getLogger("sematik.operational")
+_PRIVATE_PATHS = ("/api/v1/auth", "/api/v1/documents", "/api/v1/projects")
+
+
+def _log_event(event: str, **fields: Any) -> None:
+    """Emit one JSON line. Never include bodies, URLs, headers or credentials."""
+    record = {"event": event, **fields}
+    _OPS_LOG.info(json.dumps(record, ensure_ascii=True, separators=(",", ":"), default=str))
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    """Server-generated correlation ID, structured access log, cache controls."""
+    request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    except Exception as exc:  # noqa: BLE001 - generic external error, no body/URL logged
+        _log_event("request_failed", request_id=request_id, method=request.method,
+                   status=500, error_type=type(exc).__name__)
+        return JSONResponse({"detail": "internal error", "request_id": request_id},
+                            status_code=500, headers={"Cache-Control": "no-store"})
+    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    principal = getattr(request.state, "principal", None)
+    _log_event("request", request_id=request_id, method=request.method,
+               route=getattr(request.scope.get("route"), "path", "<unmatched>"),
+               status=status, duration_ms=elapsed_ms,
+               actor=principal.actor_id if principal else "-",
+               tenant=principal.tenant_id if principal else "-")
+    response.headers["X-Request-ID"] = request_id
+    if request.url.path.startswith(_PRIVATE_PATHS):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex)
+    _log_event("unhandled_exception", request_id=request_id,
+               error_type=type(exc).__name__)
+    return JSONResponse({"detail": "internal error", "request_id": request_id},
+                        status_code=500, headers={"Cache-Control": "no-store"})
+
+
 # CORS is a browser policy, not authentication. Same-origin deployments need
 # no entry; local dev origins are explicit and deployment overrides must list
 # individual origins. No wildcard or credentialed cross-origin access.
@@ -242,6 +295,47 @@ app.add_middleware(
 @app.get("/api/v1/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "sematik", "version": "0.0.1"}
+
+
+def _database_ready() -> bool:
+    """Read-only liveness probe for configured project storage."""
+    from sematik.project_store import ProjectStore
+    path = os.getenv("SEMATIK_PROJECT_SQLITE_PATH")
+    dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
+    if bool(path) == bool(dsn) or (path and os.getenv("VERCEL")):
+        return False
+    try:
+        store = ProjectStore(sqlite_path=pathlib.Path(path) if path else None, postgres_dsn=dsn)
+        with store.connection() as conn:
+            return store._execute(conn, "SELECT 1").fetchone() is not None
+    except Exception:  # noqa: BLE001 - readiness exposes no driver detail
+        return False
+
+
+def _object_storage_ready() -> bool:
+    """Configuration probe; private bucket contents are never exposed."""
+    # The document store selects its backend with SEMATIK_OBJECT_STORE.
+    backend = (os.getenv("SEMATIK_OBJECT_STORE") or "local").strip().lower()
+    if backend == "s3":
+        return bool(os.getenv("SEMATIK_S3_BUCKET"))
+    if backend == "local":
+        path = pathlib.Path(
+            os.getenv("SEMATIK_OBJECT_DIR", tempfile.gettempdir() + "/sematik-private-objects")
+        )
+        parent = path if path.exists() else path.parent
+        return os.access(parent, os.W_OK)
+    return False
+
+
+@app.get("/api/v1/ready", dependencies=[Depends(require_action("tenant:read"))])
+def ready() -> JSONResponse:
+    dependencies = {"database": _database_ready(), "object_storage": _object_storage_ready()}
+    ok = all(dependencies.values())
+    return JSONResponse(
+        {"status": "ready" if ok else "unavailable", "dependencies": dependencies},
+        status_code=200 if ok else 503,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/v1/tenants/{tenant_id}/access")
@@ -557,6 +651,8 @@ async def project_cache_policy(request: Request, call_next):
 
 
 app.include_router(project_router)
+app.include_router(auth_router)
+app.include_router(document_router)
 
 UI_STATIC = pathlib.Path(__file__).resolve().parent.parent / "ui" / "dist"
 if UI_STATIC.exists():

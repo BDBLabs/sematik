@@ -21,4 +21,10 @@ supersede by adding a new one.
 
 - ADR-0014: Owner-scoped server project snapshots [Proposed]
 
-- ADR-0015: Restricted preview project access [Proposed]
+- ADR-0015: Restricted preview project access [Proposed; preview-only, never a production identity system]
+- ADR-0016: Production OIDC identity and server-controlled authorization [Proposed]
+- ADR-0017: Vercel static frontend plus FastAPI function topology [Proposed; verified on isolated preview]
+- ADR-0018: Private document and evidence storage [Proposed; bucket credential dependent]
+- ADR-0019: Controlled PostgreSQL migrations and tenant isolation [Proposed]
+- ADR-0020: Version-pinned AH Corpus integration contract [Proposed]
+- ADR-0021: Authorized verification of protected previews [Accepted]
