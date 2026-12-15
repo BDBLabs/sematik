@@ -20,10 +20,20 @@ Exact model version is not exposed by this runtime; `big-pickle` is the most spe
 - Deployment topology defect found: previous Vercel build emitted no static `ui/dist` output and generated a route returning 404 for non-API paths. Corrected build now copies `ui/dist` into `public/`, sets `outputDirectory: "public"`, and was verified on isolated preview `sematik-c5402metw-bagel-tech.vercel.app`: UI root served, asset returned 200, `/api/v1/health` returned 200 JSON.
 - Owner dependencies currently blocking production readiness: production Neon database plus least-privilege credentials; OIDC provider/client enrollment; private object-storage bucket/credentials; release authorization for an exact reviewed commit. No credential is requested, printed or stored in the repository.
 
-## Work in progress
+## Checkpoint 2 — production implementation complete, PR updated, independent review requested (2026-12-15)
 
-Implementation agents are adding OIDC/session/CSRF/revocation, private document storage/extraction, and a user-facing UI restructure on non-overlapping file sets. Lead is preparing migrations, integration, evidence and independent review.
+- Branch: `chatgpt/corpus-integration`; HEAD now `454d26bc6b58a885d88f6af6b44936d8a03d5d28` (short `454d26b`).
+- Implementation complete: OIDC auth, session/CSRF/revocation, private document storage/extraction, UI restructure, migrations/RLS, Vercel topology, readiness probe alignment.
+- PR #74 updated with AI Participation fields, test evidence, known limitations, and review request for commit `454d26b`.
+- Independent cross-model review requested from `claude-sonnet-5-5` (Anthropic, via `claude` CLI) and `gpt-6` (OpenAI, via `codex` CLI); see `requests/2026-12-15-production-readiness-review.md`.
+- All tests pass: Python 284 passed; UI 27 passed; TypeScript and Vite build pass; Ruff clean on owned files.
+- No secrets printed, committed, or exposed. No production deployment performed. No owner release authorization obtained.
+- Owner-gated dependencies remain: R-01 OIDC provider/client, R-02 production Neon DB/credentials, R-03 production private object storage.
 
 ## Next actionable work
 
-Integrate the new routers, add controlled migrations with tenant RLS, run targeted and full regressions, obtain cross-model review of the exact commit, deploy an isolated preview, and record observed results.
+1. Await independent cross-model review of commit `454d26b` (reviewers to record model, version, provider, reviewed SHA, commands, findings in GitHub review or `AGENT_ROSTER.md`).
+2. Remediate any blocking review findings.
+3. Deploy isolated preview from reviewed SHA and verify with `vercel curl`.
+4. Update acceptance matrix and release certificate.
+5. Escalate remaining owner-gated items (R-01, R-02, R-03, release authorization).

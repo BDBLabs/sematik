@@ -6,8 +6,8 @@ Exact model version is not exposed by this runtime; `big-pickle` is the most spe
 | Role | Responsibility | Actual participant | Status |
 |---|---|---|---|
 | Lead Implementation Agent | Orchestration, integration, migrations, evidence | Big Pickle (big-pickle), provider `opencode`, tool OpenCode | Active |
-| Principal Systems Architect | Independent architecture/code review of exact commit | Not yet appointed; cross-model CLI review planned | OPEN gate |
-| Security Reviewer | AuthN/AuthZ, data handling, upload and deployment security | Not yet appointed; independent model review planned | OPEN gate |
+| Principal Systems Architect | Independent architecture/code review of exact commit | Requested: claude-sonnet-5-5 (Anthropic) via `claude` CLI; gpt-6 (OpenAI) via `codex` CLI | REQUESTED; commit 454d26b |
+| Security Reviewer | AuthN/AuthZ, data handling, upload and deployment security | Requested: claude-sonnet-5-5 (Anthropic) via `claude` CLI; gpt-6 (OpenAI) via `codex` CLI | REQUESTED; commit 454d26b |
 | QA and Verification Agent | Functional, regression, end-to-end acceptance | Node/pytest suites executed by Lead; independent QA model not yet appointed | IN PROGRESS |
 | UX Reviewer | Usability, accessibility, workflow verification | UI implementation agent (same underlying model as Lead, therefore not independent) | IN PROGRESS |
 | Documentation Steward | ADRs, evidence, risks, decisions, release records | Big Pickle (big-pickle), provider `opencode` | Active |

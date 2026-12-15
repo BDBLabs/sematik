@@ -26,7 +26,12 @@ All commands were run from `~/sematik-chatgpt-corpus` unless stated otherwise. E
 | 2026-12-15 | `npm --prefix ui run typecheck` after Lead's CSRF/contract fixes | FAILED initially: `import.meta.env` undefined in `auth.test.mjs` bundle, TS narrowing errors in `documents.ts`, stale `"pending"` status in `Workspace.tsx`. Fixed by adding the esbuild define, narrowing via `wrapped`, and using backend status values. |
 | 2026-12-15 | Same typecheck and full Node suite after fixes | Typecheck passed; 27 Node tests passed. Vite build passed with the existing >500 kB PDF chunk advisory. |
 | 2026-12-15 | `python3 -m pytest tests/test_operations.py -q` after aligning readiness env name | 4 passed. Readiness now reads `SEMATIK_OBJECT_STORE`, matching the document store; wrong/unconfigured backend fails closed. |
+| 2026-12-15 | `python3 -m pytest tests -q` (final full suite) | 284 passed, 1 warning. |
+| 2026-12-15 | `cd ui && node --test tests/*.test.mjs` (final) | 27 passed, 0 failed. |
+| 2026-12-15 | `npm --prefix ui run typecheck` and `npm --prefix ui run build` (final) | Both passed; existing >500 kB PDF chunk advisory remains. |
+| 2026-12-15 | `python3 -m ruff check` on owned new/changed files | All checks passed. |
+| 2026-12-15 | Commit `454d26bc6b58a885d88f6af6b44936d8a03d5d28` with AI attribution trailers; pushed to `chatgpt/corpus-integration`; PR #74 updated with review request | PR #74 ready for independent cross-model review. |
 
-Evidence logs retained outside the repository: `/tmp/sematik_vercel_build*.log`, `/tmp/sematik_preview_deploy.log`. Repository-controlled evidence is this file and `docs/production/ACCEPTANCE_MATRIX.md`.
+Evidence logs retained outside the repository: `/tmp/sematik_vercel_build*.log`, `/tmp/sematik_preview_deploy.log`, `/tmp/sematik_full_tests*.log`, `/tmp/sematik_final_tests*.log`. Repository-controlled evidence is this file and `docs/production/ACCEPTANCE_MATRIX.md`.
 
 No production database, storage bucket, OIDC client or production deployment test has been performed. No synthetic institutional record has been uploaded to any hosted environment.
