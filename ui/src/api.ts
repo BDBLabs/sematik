@@ -5,14 +5,55 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   const opts: RequestInit = {
     headers: { "Content-Type": "application/json" },
   };
-  if (body !== undefined) opts.method = "POST"; opts.body = JSON.stringify(body);
-  if (!opts.method && !opts.body) opts.method = "GET";
+  if (body !== undefined) { opts.method = "POST"; opts.body = JSON.stringify(body); }
+  else { opts.method = "GET"; }
   const r = await fetch(`${BASE}${path}`, opts);
   if (!r.ok) {
     const txt = await r.text();
     throw new Error(`API ${r.status}: ${txt}`);
   }
   return r.json() as Promise<T>;
+}
+
+// Credentials-aware fetch helper for session-backed endpoints. Unlike api<T>,
+// it preserves HTTP status and does not assume JSON bodies.
+export interface ApiFetchOptions extends Omit<RequestInit, "credentials"> {
+  redirect?: RequestRedirect;
+}
+
+const CSRF_COOKIE = "sematik_csrf";
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function readCookie(name: string): string {
+  if (typeof document === "undefined") return "";
+  for (const part of document.cookie.split(";")) {
+    const [rawName, ...rest] = part.trim().split("=");
+    if (rawName !== name) continue;
+    try { return decodeURIComponent(rest.join("=")); }
+    catch { return rest.join("="); }
+  }
+  return "";
+}
+
+// Session auth requires the CSRF token on unsafe methods. The token is a
+// non-HttpOnly cookie; it is never placed in URLs, localStorage or logs.
+export function csrfHeaders(method: string | undefined, headers?: Record<string, string>): Record<string, string> {
+  const result: Record<string, string> = {...(headers ?? {})};
+  if (method && UNSAFE_METHODS.has(method.toUpperCase())) {
+    const token = readCookie(CSRF_COOKIE);
+    if (token) result["X-CSRF-Token"] = token;
+  }
+  return result;
+}
+
+export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
+  const { headers, redirect, ...rest } = options;
+  return fetch(`${BASE}${path}`, {
+    ...rest,
+    headers: { Accept: "application/json", ...csrfHeaders(rest.method, headers as Record<string, string> | undefined) },
+    credentials: "same-origin",
+    redirect: redirect ?? "error",
+  });
 }
 
 export interface Row { [k: string]: unknown }
