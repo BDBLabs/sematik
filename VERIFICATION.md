@@ -31,6 +31,7 @@ All commands were run from `~/sematik-chatgpt-corpus` unless stated otherwise. E
 | 2026-12-15 | `npm --prefix ui run typecheck` and `npm --prefix ui run build` (final) | Both passed; existing >500 kB PDF chunk advisory remains. |
 | 2026-12-15 | `python3 -m ruff check` on owned new/changed files | All checks passed. |
 | 2026-12-15 | Commit `454d26bc6b58a885d88f6af6b44936d8a03d5d28` with AI attribution trailers; pushed to `chatgpt/corpus-integration`; PR #74 updated with review request | PR #74 ready for independent cross-model review. |
+| 2026-12-17 | PR #74 updated: Reviewing-Model set to Step 5 Preview (nvidia/stepfun-ai/step-5-preview, NVIDIA); AGENT_ROSTER.md updated | Awaiting independent cross-model review of commit `6921738`/`5831d7d`. |
 
 Evidence logs retained outside the repository: `/tmp/sematik_vercel_build*.log`, `/tmp/sematik_preview_deploy.log`, `/tmp/sematik_full_tests*.log`, `/tmp/sematik_final_tests*.log`. Repository-controlled evidence is this file and `docs/production/ACCEPTANCE_MATRIX.md`.
 

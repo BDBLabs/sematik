@@ -22,18 +22,25 @@ Exact model version is not exposed by this runtime; `big-pickle` is the most spe
 
 ## Checkpoint 2 — production implementation complete, PR updated, independent review requested (2026-12-15)
 
-- Branch: `chatgpt/corpus-integration`; HEAD now `454d26bc6b58a885d88f6af6b44936d8a03d5d28` (short `454d26b`).
+- Branch: `chatgpt/corpus-integration`; HEAD now `5831d7d` (includes roster update).
 - Implementation complete: OIDC auth, session/CSRF/revocation, private document storage/extraction, UI restructure, migrations/RLS, Vercel topology, readiness probe alignment.
-- PR #74 updated with AI Participation fields, test evidence, known limitations, and review request for commit `454d26b`.
-- Independent cross-model review requested from `claude-sonnet-5-5` (Anthropic, via `claude` CLI) and `gpt-6` (OpenAI, via `codex` CLI); see `requests/2026-12-15-production-readiness-review.md`.
+- PR #74 updated with AI Participation fields, test evidence, known limitations, and review request for commit `6921738` (implementation) / `5831d7d` (current head).
+- Independent cross-model review requested from **Step 5 Preview (nvidia/stepfun-ai/step-5-preview, NVIDIA)**; previously requested from `claude-sonnet-5-5` (Anthropic) and `gpt-6` (OpenAI); see `requests/2026-12-15-production-readiness-review.md`.
 - All tests pass: Python 284 passed; UI 27 passed; TypeScript and Vite build pass; Ruff clean on owned files.
 - No secrets printed, committed, or exposed. No production deployment performed. No owner release authorization obtained.
 - Owner-gated dependencies remain: R-01 OIDC provider/client, R-02 production Neon DB/credentials, R-03 production private object storage.
 
+## Checkpoint 3 — awaiting independent cross-model review (2026-12-17)
+
+- PR #74 OPEN, awaiting review from Step 5 Preview model.
+- Review-Commit-SHA: `6921738206009fd1fc2515e64bf1e3e5936f99ed` (implementation commit) / `5831d7d` (current head).
+- AI author stops at review boundary; will not merge.
+
 ## Next actionable work
 
-1. Await independent cross-model review of commit `454d26b` (reviewers to record model, version, provider, reviewed SHA, commands, findings in GitHub review or `AGENT_ROSTER.md`).
+1. **Await independent cross-model review** by Step 5 Preview (nvidia/stepfun-ai/step-5-preview) of commit `6921738`/`5831d7d` (reviewer to record model, version, provider, reviewed SHA, commands, findings in GitHub review or `AGENT_ROSTER.md`).
 2. Remediate any blocking review findings.
-3. Deploy isolated preview from reviewed SHA and verify with `vercel curl`.
-4. Update acceptance matrix and release certificate.
-5. Escalate remaining owner-gated items (R-01, R-02, R-03, release authorization).
+3. Obtain re-review if material changes required.
+4. Deploy isolated preview from reviewed SHA and verify with `vercel curl`.
+5. Update acceptance matrix and release certificate.
+6. Escalate remaining owner-gated items (R-01, R-02, R-03, release authorization).
