@@ -140,11 +140,8 @@ async def upload_document(
     name = (file.filename or "").strip()
     try:
         record = store.create_document(principal, name=name, data=data)
-    except DuplicateDocument as exc:
-        return _no_store(
-            {"detail": "duplicate document", "existing_document_id": exc.document_id},
-            status_code=409,
-        )
+    except DuplicateDocument:
+        return _no_store({"detail": "duplicate document"}, status_code=409)
     except Exception as exc:  # noqa: BLE001 - all backend failures map to generic errors
         raise _map_error(exc) from None
     return _no_store(record, status_code=201)

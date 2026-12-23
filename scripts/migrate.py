@@ -23,6 +23,8 @@ MIGRATIONS = ROOT / "migrations"
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
+from sematik.db import postgres_sslrootcert
+
 LEDGER = """
 CREATE TABLE IF NOT EXISTS sematik_schema_migrations (
     version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL
@@ -34,10 +36,9 @@ def _connect():
     dsn = os.getenv("SEMATIK_MIGRATION_DATABASE_URL") or os.getenv("SEMATIK_PROJECT_DATABASE_URL")
     path = os.getenv("SEMATIK_PROJECT_SQLITE_PATH")
     if dsn:
-        import certifi
         import psycopg
         conn = psycopg.connect(dsn, connect_timeout=5, sslmode="verify-full",
-                               sslrootcert=certifi.where())
+                               sslrootcert=postgres_sslrootcert())
         return conn, "postgres"
     if path:
         conn = __import__("sqlite3").connect(path, timeout=5)

@@ -117,7 +117,6 @@ def store(db_path):
     result = AuthStore(sqlite_path=db_path)
     result.initialize()
     result.upsert_membership(
-        testing_bypass_rls=True,
         issuer=ISSUER,
         subject="subject-1",
         tenant_id="tenant-a",
@@ -126,7 +125,6 @@ def store(db_path):
         assigned_by="operator",
     )
     result.upsert_membership(
-        testing_bypass_rls=True,
         issuer=ISSUER,
         subject="subject-1",
         tenant_id="tenant-b",
@@ -348,6 +346,53 @@ def test_rate_limit(client, provider, store):
             assert response.status_code == 429
         else:
             assert response.status_code == 302
+
+
+def test_rate_limit_store_failure_denies_with_503(client, store, monkeypatch):
+    def broken(**kwargs):
+        raise RuntimeError("rate limiter down")
+
+    monkeypatch.setattr(store, "check_rate_limit", broken)
+    response = client.get("/api/v1/auth/login", follow_redirects=False)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+    assert "location" not in response.headers
+
+
+def test_production_requires_explicit_redirect_uri(client, monkeypatch):
+    monkeypatch.setenv("SEMATIK_ENV", "production")
+    monkeypatch.delenv("SEMATIK_OIDC_REDIRECT_URI", raising=False)
+    response = client.get("/api/v1/auth/login", follow_redirects=False)
+    assert response.status_code == 503
+
+
+def test_missing_kid_is_denied(client, provider, store):
+    query, _ = start_login(client)
+    state = query["state"][0]
+    code = provider.issue_code(query["nonce"][0], verifier_for(store, state))
+    now = datetime.now(UTC)
+    provider.token_override = jwt.encode(
+        {"iss": ISSUER, "aud": AUDIENCE, "sub": "subject-1",
+         "exp": now + timedelta(minutes=5), "iat": now, "nonce": query["nonce"][0]},
+        provider.key, algorithm="RS256",
+    )
+    response = client.get("/api/v1/auth/callback", params={"code": code, "state": state})
+    assert response.status_code == 401
+
+
+def test_membership_role_change_revokes_existing_sessions(client, provider, store):
+    _, response = complete_login(client, provider, store, requested_tenant="tenant-a")
+    assert response.status_code == 302
+    assert client.get("/protected").status_code == 200
+    store.upsert_membership(
+        issuer=ISSUER,
+        subject="subject-1",
+        tenant_id="tenant-a",
+        roles=["project_owner"],
+        active=True,
+        assigned_by="operator",
+    )
+    assert client.get("/protected").status_code in (401, 503)
 
 
 def test_no_single_backend_config_fails_closed(client, monkeypatch):

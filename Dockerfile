@@ -22,7 +22,7 @@ COPY pyproject.toml ./
 COPY src/ ./src/
 COPY tests/fixtures/ ./tests/fixtures/
 COPY api/ ./api/
-RUN pip install --no-cache-dir -e ".[api,postgres]"
+RUN pip install --no-cache-dir -e ".[api,postgres,storage]"
 
 # Copy built UI from the frontend stage
 COPY --from=ui-builder /app/ui/dist/ /app/ui/dist/

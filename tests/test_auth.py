@@ -142,10 +142,11 @@ def test_missing_policy_and_owner_scope_deny():
 
 def test_cors_is_explicit(client: TestClient):
     headers = {"Access-Control-Request-Method": "POST",
-               "Access-Control-Request-Headers": "authorization,content-type"}
+               "Access-Control-Request-Headers": "authorization,content-type,x-csrf-token"}
     allowed = client.options("/api/v1/profile",
                              headers={**headers, "Origin": "http://localhost:5173"})
     assert allowed.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert "x-csrf-token" in allowed.headers.get("access-control-allow-headers", "").lower()
     denied = client.options("/api/v1/profile",
                             headers={**headers, "Origin": "https://hostile.example"})
     assert "access-control-allow-origin" not in denied.headers

@@ -14,7 +14,13 @@ from fastapi.testclient import TestClient
 from api.auth import get_identity_provider
 from api.documents import get_document_store
 from sematik.access import Principal
-from sematik.document_store import DocumentStore, LocalObjectStore
+from sematik.document_store import (
+    DocumentNotFound,
+    DocumentStore,
+    LocalObjectStore,
+    RevisionConflict,
+    extract_passages,
+)
 
 
 def actor(credential: str) -> Principal | None:
@@ -150,6 +156,26 @@ def test_text_upload_extracts_passages_and_search(app_client):
     assert "second line" in hit["snippet"]
 
 
+def test_search_treats_like_wildcards_literally(app_client):
+    client, _, _ = app_client
+    created = upload_text(client, content=b"100% done\nfoo_bar\nplain\n")
+    assert created.status_code == 201
+
+    def total(query: str) -> int:
+        response = client.get(
+            "/api/v1/documents/search", headers=headers(), params={"q": query}
+        )
+        assert response.status_code == 200
+        return response.json()["total"]
+
+    assert total("100%") == 1
+    assert total("1_0%") == 0
+    assert total("foo_bar") == 1
+    assert total("fooXbar") == 0
+    assert total("%") == 1
+    assert total("_") == 1
+
+
 def test_pdf_upload_extracts_page_passages(app_client):
     client, _, _ = app_client
     pdf = make_pdf("HelloPDF")
@@ -179,8 +205,8 @@ def test_duplicate_detection_returns_409(app_client):
     second = upload_text(client, content=b"same bytes")
     assert second.status_code == 409
     body = second.json()
-    assert body["detail"] == "duplicate document"
-    assert body["existing_document_id"] == first.json()["document_id"]
+    assert body == {"detail": "duplicate document"}
+    assert first.json()["document_id"] not in second.text
 
 
 def test_invalid_type_oversize_malformed_and_empty(app_client, monkeypatch):
@@ -352,6 +378,89 @@ def test_all_document_routes_require_auth_and_role(app_client):
     assert r.status_code == 403
     r = client.delete(f"/api/v1/documents/{doc_id}?revision=1", headers=headers("reader-a"))
     assert r.status_code == 403
+
+
+def test_delete_commits_metadata_before_best_effort_object_cleanup(tmp_path):
+    class FailingDeleteStore(LocalObjectStore):
+        def __init__(self, root):
+            super().__init__(root)
+            self.delete_calls = 0
+
+        def delete(self, key):
+            self.delete_calls += 1
+            raise OSError("object store down")
+
+    db_path = tmp_path / "delete.db"
+    objects = FailingDeleteStore(tmp_path / "objects")
+    store = DocumentStore(sqlite_path=db_path, object_store=objects)
+    store.initialize()
+    principal = actor("owner-a")
+    created = store.create_document(principal, name="delete.txt", data=b"delete me")
+    store.delete_document(principal, created["document_id"], revision=1)
+    assert objects.delete_calls == 1
+    with pytest.raises(DocumentNotFound):
+        store.get_document(principal, created["document_id"])
+
+
+def test_delete_checks_scope_and_revision_before_object_removal(tmp_path):
+    class CountingStore(LocalObjectStore):
+        def __init__(self, root):
+            super().__init__(root)
+            self.delete_calls = 0
+
+        def delete(self, key):
+            self.delete_calls += 1
+            return super().delete(key)
+
+    db_path = tmp_path / "delete-guard.db"
+    objects = CountingStore(tmp_path / "objects")
+    store = DocumentStore(sqlite_path=db_path, object_store=objects)
+    store.initialize()
+    owner = actor("owner-a")
+    other = actor("other-tenant")
+    created = store.create_document(owner, name="keep.txt", data=b"keep me")
+    doc_id = created["document_id"]
+
+    with pytest.raises(DocumentNotFound):
+        store.delete_document(other, doc_id, revision=1)
+    with pytest.raises(RevisionConflict):
+        store.delete_document(owner, doc_id, revision=99)
+    assert objects.delete_calls == 0
+    assert store.get_document(owner, doc_id)["name"] == "keep.txt"
+
+    store.delete_document(owner, doc_id, revision=1)
+    assert objects.delete_calls == 1
+    with pytest.raises(DocumentNotFound):
+        store.get_document(owner, doc_id)
+
+
+def test_extraction_limits_fail_closed(monkeypatch):
+    from sematik import document_store
+
+    monkeypatch.setattr(document_store, "MAX_TEXT_PASSAGES", 2)
+    with pytest.raises(ValueError, match="extraction limit exceeded"):
+        extract_passages("many.txt", "text/plain", b"one\ntwo\nthree\n")
+
+    monkeypatch.setattr(document_store, "MAX_TEXT_PASSAGES", 20_000)
+    monkeypatch.setattr(document_store, "MAX_EXTRACTED_CHARS", 5)
+    with pytest.raises(ValueError, match="extraction limit exceeded"):
+        extract_passages("long.txt", "text/plain", b"abc\ndef")
+
+    monkeypatch.setattr(document_store, "MAX_EXTRACTED_CHARS", 2_000_000)
+    monkeypatch.setattr(document_store, "MAX_PDF_PAGES", 0)
+    with pytest.raises(ValueError, match="extraction limit exceeded"):
+        extract_passages("doc.pdf", "application/pdf", make_pdf("HelloPDF"))
+
+
+def test_upload_extraction_limit_rejects_and_cleans_up(app_client, monkeypatch):
+    client, _, object_dir = app_client
+    monkeypatch.setattr("sematik.document_store.MAX_EXTRACTED_CHARS", 5)
+    response = upload_text(client, content=b"1234567890")
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid document"}
+    assert response.headers["cache-control"] == "no-store"
+    assert list(object_dir.rglob("original")) == []
+    assert client.get("/api/v1/documents", headers=headers()).json() == {"documents": []}
 
 
 def test_postgres_connection_sets_tenant_context(monkeypatch):

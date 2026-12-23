@@ -253,7 +253,8 @@ async def request_context(request: Request, call_next):
         _log_event("request_failed", request_id=request_id, method=request.method,
                    status=500, error_type=type(exc).__name__)
         return JSONResponse({"detail": "internal error", "request_id": request_id},
-                            status_code=500, headers={"Cache-Control": "no-store"})
+                            status_code=500,
+                            headers={"Cache-Control": "no-store", "X-Request-ID": request_id})
     elapsed_ms = round((time.monotonic() - started) * 1000, 1)
     principal = getattr(request.state, "principal", None)
     _log_event("request", request_id=request_id, method=request.method,
@@ -273,7 +274,8 @@ async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
     _log_event("unhandled_exception", request_id=request_id,
                error_type=type(exc).__name__)
     return JSONResponse({"detail": "internal error", "request_id": request_id},
-                        status_code=500, headers={"Cache-Control": "no-store"})
+                        status_code=500,
+                        headers={"Cache-Control": "no-store", "X-Request-ID": request_id})
 
 
 # CORS is a browser policy, not authentication. Same-origin deployments need
@@ -288,7 +290,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(_allowed_origins),
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
 )
 
 
@@ -317,7 +319,13 @@ def _object_storage_ready() -> bool:
     # The document store selects its backend with SEMATIK_OBJECT_STORE.
     backend = (os.getenv("SEMATIK_OBJECT_STORE") or "local").strip().lower()
     if backend == "s3":
-        return bool(os.getenv("SEMATIK_S3_BUCKET"))
+        if not os.getenv("SEMATIK_S3_BUCKET"):
+            return False
+        try:
+            import boto3  # noqa: F401 - configuration check only; no network call
+        except Exception:  # noqa: BLE001 - missing optional dependency fails closed
+            return False
+        return True
     if backend == "local":
         path = pathlib.Path(
             os.getenv("SEMATIK_OBJECT_DIR", tempfile.gettempdir() + "/sematik-private-objects")

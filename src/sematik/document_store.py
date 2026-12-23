@@ -24,12 +24,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .access import Principal
+from .db import postgres_sslrootcert
 
 DOCUMENTS_TABLE = "sematik_documents_v1"
 PASSAGES_TABLE = "sematik_passages_v1"
 SCOPE = "issuer = ? AND tenant_id = ? AND actor_id = ?"
 _SAFE_ID = re.compile(r"[A-Za-z0-9._-]+\Z")
 MAX_NAME_LENGTH = 255
+MAX_EXTRACTED_CHARS = 2_000_000
+MAX_PDF_PAGES = 500
+MAX_TEXT_PASSAGES = 20_000
 
 
 class DocumentStoreError(RuntimeError):
@@ -273,17 +277,30 @@ def _decode_text(data: bytes) -> str:
         raise ValueError("invalid text") from exc
 
 
+def _like_contains(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def extract_passages(name: str, media_type: str, data: bytes) -> list[PassageRecord]:
+    def add(passages: list[PassageRecord], locator: str, text: str, total: int) -> int:
+        if len(passages) >= MAX_TEXT_PASSAGES:
+            raise ValueError("extraction limit exceeded")
+        total += len(text)
+        if total > MAX_EXTRACTED_CHARS:
+            raise ValueError("extraction limit exceeded")
+        passages.append(PassageRecord(locator=locator, text=text, ordinal=len(passages)))
+        return total
+
     if media_type in {"text/plain", "text/markdown"}:
         text = _decode_text(data)
         # Preserve logical lines; normalize line endings.
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         passages: list[PassageRecord] = []
-        ordinal = 0
+        total = 0
         for i, line in enumerate(lines, start=1):
             if line.strip():
-                passages.append(PassageRecord(locator=f"Line {i}", text=line, ordinal=ordinal))
-                ordinal += 1
+                total = add(passages, f"Line {i}", line, total)
         return passages
     if media_type == "application/pdf":
         try:
@@ -292,15 +309,20 @@ def extract_passages(name: str, media_type: str, data: bytes) -> list[PassageRec
             raise RuntimeError("extraction_unavailable") from exc
         try:
             reader = PdfReader(io.BytesIO(data))
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise ValueError("extraction limit exceeded")
             passages = []
-            ordinal = 0
+            total = 0
             for page_num, page in enumerate(reader.pages, start=1):
+                if page_num > MAX_PDF_PAGES:
+                    raise ValueError("extraction limit exceeded")
                 text = page.extract_text() or ""
                 text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
                 if text:
-                    passages.append(PassageRecord(locator=f"PDF page {page_num}", text=text, ordinal=ordinal))
-                    ordinal += 1
+                    total = add(passages, f"PDF page {page_num}", text, total)
             return passages
+        except ValueError:
+            raise
         except RuntimeError:
             raise
         except Exception as exc:
@@ -321,7 +343,6 @@ class DocumentStore:
     def connection(self, tenant_id: str | None = None):
         if self.postgres_dsn:
             try:
-                import certifi
                 import psycopg
                 from psycopg.rows import dict_row
             except Exception as exc:
@@ -331,7 +352,7 @@ class DocumentStore:
                     self.postgres_dsn,
                     connect_timeout=5,
                     sslmode="verify-full",
-                    sslrootcert=certifi.where(),
+                    sslrootcert=postgres_sslrootcert(),
                     row_factory=dict_row,
                 )
             except Exception as exc:
@@ -525,8 +546,8 @@ class DocumentStore:
             params: list[Any] = [*self._scope(principal), document_id]
             where = f"WHERE {SCOPE} AND document_id = ?"
             if needle:
-                where += " AND lower(text) LIKE ?"
-                params.append(f"%{needle}%")
+                where += " AND lower(text) LIKE ? ESCAPE '\\'"
+                params.append(_like_contains(needle))
             count_row = self._execute(
                 conn,
                 f"SELECT COUNT(*) AS n FROM {PASSAGES_TABLE} {where}",
@@ -566,7 +587,7 @@ class DocumentStore:
             raise ValueError("query required")
         limit = max(0, min(int(limit), 100))
         offset = max(0, int(offset))
-        needle = f"%{query.lower()}%"
+        needle = _like_contains(query.lower())
         with self.connection(principal.tenant_id) as conn:
             count_row = self._execute(
                 conn,
@@ -578,7 +599,7 @@ class DocumentStore:
                  AND d.actor_id = p.actor_id AND d.document_id = p.document_id
                 WHERE p.issuer = ? AND p.tenant_id = ? AND p.actor_id = ?
                   AND d.status = 'ready'
-                  AND lower(p.text) LIKE ?
+                  AND lower(p.text) LIKE ? ESCAPE '\\'
                 """,
                 (*self._scope(principal), needle),
             ).fetchone()
@@ -593,7 +614,7 @@ class DocumentStore:
                  AND d.actor_id = p.actor_id AND d.document_id = p.document_id
                 WHERE p.issuer = ? AND p.tenant_id = ? AND p.actor_id = ?
                   AND d.status = 'ready'
-                  AND lower(p.text) LIKE ?
+                  AND lower(p.text) LIKE ? ESCAPE '\\'
                 ORDER BY d.created_at DESC, p.document_id DESC, p.ordinal ASC
                 LIMIT ? OFFSET ?
                 """,
@@ -827,8 +848,11 @@ class DocumentStore:
             key = row.get("storage_key")
             if not isinstance(key, str):
                 raise StorageUnavailable("storage unavailable")
-            # Remove DB row first inside transaction; then delete object. If object
-            # deletion fails, DB transaction rolls back so metadata remains.
+            # Commit the metadata deletion first (authoritative store), then
+            # remove the private object best-effort. A transient object-store
+            # failure must not roll back metadata after S3 may already have
+            # removed the object, and cross-tenant/stale callers never reach
+            # object deletion because the row scope/revision check aborts.
             self._execute(
                 conn,
                 f"DELETE FROM {PASSAGES_TABLE} WHERE {SCOPE} AND document_id = ?",
@@ -841,10 +865,12 @@ class DocumentStore:
             )
             if getattr(result, "rowcount", 0) != 1:
                 raise RevisionConflict("revision conflict")
-            try:
-                self.object_store.delete(key)
-            except DocumentNotFound:
-                # Object already gone; metadata deletion can proceed.
-                pass
-            except Exception as exc:
-                raise StorageUnavailable("storage unavailable") from exc
+        # Transaction has committed here. Orphaned private objects (if any)
+        # are not reachable through tenant-scoped APIs and can be cleaned up
+        # by retention tooling; metadata remains the source of truth.
+        try:
+            self.object_store.delete(key)
+        except DocumentNotFound:
+            pass
+        except Exception:  # noqa: BLE001, S110 - metadata is already deleted
+            pass

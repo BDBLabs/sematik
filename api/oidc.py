@@ -208,7 +208,9 @@ class OIDCClient:
         if alg not in ALLOWED_ALGS:
             raise ValueError("id_token alg not allowed")
         kid = header.get("kid")
-        keys = [key for key in self._jwks_set().keys if kid is None or key.key_id == kid]
+        if not isinstance(kid, str) or not kid:
+            raise ValueError("id_token kid missing")
+        keys = [key for key in self._jwks_set().keys if key.key_id == kid]
         if not keys:
             raise ValueError("signing key not found")
         signing_key = keys[0]

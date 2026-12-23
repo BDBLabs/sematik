@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .access import Principal
+from .db import postgres_sslrootcert
 
 SESSION_TABLE = "sematik_auth_sessions_v1"
 MEMBERSHIP_TABLE = "sematik_identity_membership_v1"
@@ -266,9 +267,32 @@ class AuthStore:
         self.postgres_dsn = postgres_dsn
 
     @contextmanager
-    def connection(self, tenant_id: str | None = None):
+    def connection(
+        self,
+        tenant_id: str | None = None,
+        *,
+        auth_issuer: str | None = None,
+        auth_subject: str | None = None,
+        session_digest: str | None = None,
+        oidc_state_hash: str | None = None,
+        rate_limit_scope: str | None = None,
+        rate_limit_key: str | None = None,
+        event_scope: str | None = None,
+    ):
+        contexts = (
+            ("tenant_id", tenant_id),
+            ("auth_issuer", auth_issuer),
+            ("auth_subject", auth_subject),
+            ("session_digest", session_digest),
+            ("oidc_state_hash", oidc_state_hash),
+            ("rate_limit_scope", rate_limit_scope),
+            ("rate_limit_key", rate_limit_key),
+            ("event_scope", event_scope),
+        )
+        for name, value in contexts:
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must be a non-empty string")
         if self.postgres_dsn:
-            import certifi
             import psycopg
             from psycopg.rows import dict_row
 
@@ -276,7 +300,7 @@ class AuthStore:
                 self.postgres_dsn,
                 connect_timeout=5,
                 sslmode="verify-full",
-                sslrootcert=certifi.where(),
+                sslrootcert=postgres_sslrootcert(),
                 row_factory=dict_row,
             )
         else:
@@ -288,19 +312,32 @@ class AuthStore:
             conn.row_factory = sqlite3.Row
         try:
             with conn:
-                if tenant_id is not None:
-                    if not isinstance(tenant_id, str) or not tenant_id:
-                        raise ValueError("tenant_id must be a non-empty string")
-                    if self.postgres_dsn:
-                        # Transaction-local tenant context for RLS policies.
-                        self._execute(
-                            conn,
-                            "SELECT set_config('app.tenant_id', ?, true)",
-                            (tenant_id,),
-                        )
-                    else:
-                        # No RLS in SQLite, but keep the same explicit context call.
-                        self._execute(conn, "SELECT ?", (tenant_id,))
+                if self.postgres_dsn:
+                    # Transaction-local context. Every PostgreSQL request path
+                    # sets all values explicitly so stale/unset GUCs fail closed
+                    # under the RLS policies in migrations/0001_rls_postgres.sql.
+                    self._execute(
+                        conn,
+                        """SELECT
+                            set_config('app.tenant_id', ?, true),
+                            set_config('app.auth_issuer', ?, true),
+                            set_config('app.auth_subject', ?, true),
+                            set_config('app.session_digest', ?, true),
+                            set_config('app.oidc_state_hash', ?, true),
+                            set_config('app.rate_limit_scope', ?, true),
+                            set_config('app.rate_limit_key', ?, true),
+                            set_config('app.auth_event_scope', ?, true)""",
+                        (
+                            tenant_id or "",
+                            auth_issuer or "",
+                            auth_subject or "",
+                            session_digest or "",
+                            oidc_state_hash or "",
+                            rate_limit_scope or "",
+                            rate_limit_key or "",
+                            event_scope or "",
+                        ),
+                    )
                 yield conn
         finally:
             conn.close()
@@ -321,7 +358,6 @@ class AuthStore:
     def upsert_membership(
         self,
         *,
-        testing_bypass_rls: bool = False,
         issuer: str,
         subject: str,
         tenant_id: str,
@@ -331,7 +367,13 @@ class AuthStore:
     ) -> None:
         now = _iso(_utcnow())
         roles_json = json.dumps(list(roles), ensure_ascii=True)
-        with self.connection(tenant_id=None if testing_bypass_rls else tenant_id) as conn:
+        with self.connection(tenant_id=tenant_id) as conn:
+            existing = self._execute(
+                conn,
+                f"""SELECT roles_json, active FROM {MEMBERSHIP_TABLE}
+                    WHERE issuer = ? AND subject = ? AND tenant_id = ?""",
+                (issuer, subject, tenant_id),
+            ).fetchone()
             if self.postgres_dsn:
                 self._execute(
                     conn,
@@ -358,17 +400,32 @@ class AuthStore:
                             assigned_at=excluded.assigned_at""",
                     (issuer, subject, tenant_id, roles_json, 1 if active else 0, assigned_by, now),
                 )
+            # Deactivation or role changes invalidate existing sessions for the
+            # member in this tenant instead of waiting for natural expiry.
+            changed = existing is not None and (
+                not active
+                or not bool(existing["active"])
+                or existing["roles_json"] != roles_json
+            )
+            if changed:
+                self._execute(
+                    conn,
+                    f"""UPDATE {SESSION_TABLE} SET revoked_at = ?
+                        WHERE issuer = ? AND subject = ? AND tenant_id = ?
+                          AND revoked_at IS NULL""",
+                    (now, issuer, subject, tenant_id),
+                )
 
     def get_active_memberships(self, *, issuer: str, subject: str) -> list[dict[str, Any]]:
-        # Membership lookup is keyed by verified issuer+subject; tenant context is not
-        # known before selection. The query is still parameterized and scoped.
-        with self.connection() as conn:
+        # Pre-tenant lookup is bounded by the RLS membership_self_lookup policy
+        # to rows matching this verified issuer/subject pair.
+        with self.connection(auth_issuer=issuer, auth_subject=subject) as conn:
             rows = self._execute(
                 conn,
                 f"""SELECT issuer, subject, tenant_id, roles_json, active
                     FROM {MEMBERSHIP_TABLE}
                     WHERE issuer = ? AND subject = ? AND active = ?""",
-                (issuer, subject, 1),
+                (issuer, subject, True),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
@@ -387,14 +444,15 @@ class AuthStore:
         redirect_uri: str,
         expires_at: datetime,
     ) -> None:
-        with self.connection() as conn:
+        state_hash = hash_token(state)
+        with self.connection(oidc_state_hash=state_hash) as conn:
             self._execute(
                 conn,
                 f"""INSERT INTO {STATE_TABLE}
                     (state_hash, nonce, code_verifier, requested_tenant, redirect_uri, expires_at, created_at, used_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, NULL)""",
                 (
-                    hash_token(state),
+                    state_hash,
                     nonce,
                     code_verifier,
                     requested_tenant,
@@ -407,7 +465,7 @@ class AuthStore:
     def consume_oidc_state(self, *, state: str, now: datetime | None = None) -> OIDCStateRecord | None:
         now = now or _utcnow()
         state_hash = hash_token(state)
-        with self.connection() as conn:
+        with self.connection(oidc_state_hash=state_hash) as conn:
             row = self._execute(
                 conn,
                 f"""SELECT nonce, code_verifier, requested_tenant, redirect_uri, expires_at, used_at
@@ -470,7 +528,7 @@ class AuthStore:
     def get_session(self, *, session_token: str, now: datetime | None = None) -> SessionRecord | None:
         now = now or _utcnow()
         digest = hash_token(session_token)
-        with self.connection() as conn:
+        with self.connection(session_digest=digest) as conn:
             row = self._execute(
                 conn,
                 f"""SELECT issuer, subject, tenant_id, roles_json, expires_at, revoked_at, csrf_token_hash
@@ -516,7 +574,11 @@ class AuthStore:
         request_id: str,
         detail: str | None = None,
     ) -> None:
-        with self.connection(tenant_id=tenant_id) as conn:
+        context = (
+            {"tenant_id": tenant_id} if tenant_id is not None
+            else {"event_scope": "global"}
+        )
+        with self.connection(**context) as conn:
             self._execute(
                 conn,
                 f"""INSERT INTO {EVENT_TABLE}
@@ -548,7 +610,7 @@ class AuthStore:
         now = now or _utcnow()
         cutoff = now - timedelta(seconds=window_seconds)
         key_hash = hash_identifier(key)
-        with self.connection() as conn:
+        with self.connection(rate_limit_scope=scope, rate_limit_key=key_hash) as conn:
             self._execute(
                 conn,
                 f"DELETE FROM {ATTEMPT_TABLE} WHERE scope = ? AND key_hash = ? AND occurred_at < ?",

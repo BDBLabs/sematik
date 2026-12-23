@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .access import Principal
+from .db import postgres_sslrootcert
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sematik_project_snapshots_v1 (
@@ -18,7 +19,9 @@ CREATE TABLE IF NOT EXISTS sematik_project_snapshots_v1 (
     project_id TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL,
     updated_at TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (issuer, tenant_id, actor_id, project_id)
-)
+);
+CREATE INDEX IF NOT EXISTS idx_sematik_project_snapshots_tenant
+    ON sematik_project_snapshots_v1 (tenant_id, actor_id, updated_at DESC)
 """
 TABLE = "sematik_project_snapshots_v1"
 SCOPE = "issuer = ? AND tenant_id = ? AND actor_id = ?"
@@ -31,17 +34,32 @@ class ProjectStore:
         self.sqlite_path, self.postgres_dsn = sqlite_path, postgres_dsn
 
     @contextmanager
-    def connection(self):
+    def connection(self, tenant_id: str | None = None):
+        if tenant_id is not None and (not isinstance(tenant_id, str) or not tenant_id):
+            raise ValueError("tenant_id must be a non-empty string")
         if self.postgres_dsn:
-            import certifi
             import psycopg
             from psycopg.rows import dict_row
-            conn = psycopg.connect(self.postgres_dsn, connect_timeout=5, sslmode="verify-full", sslrootcert=certifi.where(), row_factory=dict_row)
+            conn = psycopg.connect(
+                self.postgres_dsn,
+                connect_timeout=5,
+                sslmode="verify-full",
+                sslrootcert=postgres_sslrootcert(),
+                row_factory=dict_row,
+            )
         else:
             conn = sqlite3.connect(self.sqlite_path.resolve().as_uri()+"?mode=rw", uri=True, timeout=5)
             conn.row_factory = sqlite3.Row
         try:
             with conn:
+                if self.postgres_dsn:
+                    # Transaction-local context; an empty value denies all rows
+                    # under the FORCE RLS policies.
+                    self._execute(
+                        conn,
+                        "SELECT set_config('app.tenant_id', ?, true)",
+                        (tenant_id or "",),
+                    )
                 yield conn
         finally:
             conn.close()
@@ -55,7 +73,8 @@ class ProjectStore:
             fd = os.open(self.sqlite_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         with self.connection() as conn:
-            self._execute(conn, SCHEMA)
+            for statement in [s.strip() for s in SCHEMA.split(";") if s.strip()]:
+                self._execute(conn, statement)
 
     @staticmethod
     def _scope(principal: Principal):
@@ -69,7 +88,7 @@ class ProjectStore:
     def create(self, principal, snapshot):
         payload, digest, now = self._content(snapshot)
         project_id = uuid.uuid4().hex
-        with self.connection() as conn:
+        with self.connection(principal.tenant_id) as conn:
             self._execute(conn, f"""INSERT INTO {TABLE}
                 (issuer,tenant_id,actor_id,project_id,name,revision,updated_at,digest,payload)
                 VALUES (?,?,?,?,?,1,?,?,?)""",
@@ -78,7 +97,7 @@ class ProjectStore:
                 "updated_at": now, "digest": digest}
 
     def list(self, principal, offset=0):
-        with self.connection() as conn:
+        with self.connection(principal.tenant_id) as conn:
             rows = self._execute(conn, f"""SELECT project_id,name,revision,updated_at,digest
                 FROM {TABLE} WHERE {SCOPE}
                 ORDER BY updated_at DESC,project_id LIMIT 100 OFFSET ?""",
@@ -86,7 +105,7 @@ class ProjectStore:
         return [dict(row) for row in rows]
 
     def get(self, principal, project_id):
-        with self.connection() as conn:
+        with self.connection(principal.tenant_id) as conn:
             row = self._execute(conn, f"""SELECT project_id,name,revision,updated_at,digest,payload
                 FROM {TABLE} WHERE {SCOPE} AND project_id = ?""",
                 (*self._scope(principal), project_id)).fetchone()
@@ -101,7 +120,7 @@ class ProjectStore:
 
     def replace(self, principal, project_id, revision, snapshot):
         payload, digest, now = self._content(snapshot)
-        with self.connection() as conn:
+        with self.connection(principal.tenant_id) as conn:
             result = self._execute(conn, f"""UPDATE {TABLE} SET name=?,revision=revision+1,
                 updated_at=?,digest=?,payload=? WHERE {SCOPE} AND project_id=? AND revision=?""",
                 (snapshot["name"], now, digest, payload, *self._scope(principal), project_id, revision))
@@ -111,7 +130,7 @@ class ProjectStore:
             return None
 
     def delete(self, principal, project_id, revision):
-        with self.connection() as conn:
+        with self.connection(principal.tenant_id) as conn:
             result = self._execute(conn, f"DELETE FROM {TABLE} WHERE {SCOPE} AND project_id=? AND revision=?",
                 (*self._scope(principal), project_id, revision))
             return result.rowcount == 1

@@ -70,10 +70,20 @@ def _source_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _is_local_env() -> bool:
+    return os.getenv("SEMATIK_ENV", "production").strip().lower() in {
+        "dev", "local", "development", "test",
+    }
+
+
 def _redirect_uri(request: Request) -> str:
     configured = os.getenv("SEMATIK_OIDC_REDIRECT_URI", "").strip()
     if configured:
         return configured
+    # Host headers are caller-controlled; only local/development runs may
+    # derive a loopback callback from the request origin.
+    if not _is_local_env():
+        raise OIDCConfigError("oidc redirect uri missing")
     base = str(request.base_url).rstrip("/")
     return f"{base}/api/v1/auth/callback"
 
@@ -113,8 +123,8 @@ def _rate_limited(store: AuthStore, scope: str, key: str, request: Request) -> b
     window = 300
     try:
         allowed = store.check_rate_limit(scope=scope, key=key, limit=limit, window_seconds=window)
-    except Exception:  # noqa: BLE001 - fail closed when limiter unavailable
-        return True
+    except Exception:  # noqa: BLE001 - limiter failure denies with 503, never allows
+        raise HTTPException(503, "authentication unavailable") from None
     if not allowed:
         _audit(store, request=request, event_type="login_rate_limited", outcome="deny",
                detail=scope)
@@ -131,13 +141,13 @@ def login(
         raise HTTPException(503, "authentication unavailable")
     try:
         config = load_oidc_config()
+        redirect_uri = _redirect_uri(request)
         client = OIDCClient(config)
     except OIDCConfigError:
         _audit(store, request=request, event_type="login", outcome="deny")
         raise HTTPException(503, "authentication unavailable")
     if _rate_limited(store, "source", _source_ip(request), request):
         raise HTTPException(429, "too many requests")
-    redirect_uri = _redirect_uri(request)
     state = generate_state()
     nonce = generate_nonce()
     verifier = generate_pkce_verifier()

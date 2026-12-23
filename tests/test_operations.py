@@ -127,3 +127,31 @@ def test_access_log_is_json_without_url_or_body(client: TestClient, caplog):
     assert re.fullmatch(r"[a-f0-9]{32}", entry["request_id"])
     assert entry["status"] == 200
     assert "url" not in entry and "body" not in entry and "authorization" not in entry
+
+
+def test_unhandled_exception_returns_correlated_generic_error():
+    async def boom():
+        raise RuntimeError("SECRET_INTERNAL_DETAIL")
+
+    path = "/api/v1/_test_boom"
+    from starlette.routing import Mount
+
+    main.app.add_api_route(path, boom, methods=["GET"])
+    added = main.app.router.routes.pop()
+    mount_index = next(
+        index for index, route in enumerate(main.app.router.routes) if isinstance(route, Mount)
+    )
+    main.app.router.routes.insert(mount_index, added)
+    try:
+        with TestClient(main.app, raise_server_exceptions=False) as test_client:
+            response = test_client.get(path)
+    finally:
+        main.app.router.routes[:] = [
+            route for route in main.app.router.routes if getattr(route, "path", None) != path
+        ]
+    assert response.status_code == 500
+    assert response.json()["detail"] == "internal error"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert re.fullmatch(r"[a-f0-9]{32}", response.headers["X-Request-ID"])
+    assert response.headers["X-Request-ID"] == response.json()["request_id"]
+    assert "SECRET_INTERNAL_DETAIL" not in response.text

@@ -1,4 +1,4 @@
 {
-  "buildCommand": "pip install '.[api,postgres]' && npm --prefix ui ci && npm --prefix ui run build && mkdir -p public && cp -R ui/dist/. public/",
+  "buildCommand": "pip install '.[api,postgres,storage]' && npm --prefix ui ci && npm --prefix ui run build && mkdir -p public && cp -R ui/dist/. public/",
   "outputDirectory": "public"
 }
