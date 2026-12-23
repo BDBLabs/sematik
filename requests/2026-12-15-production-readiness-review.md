@@ -39,3 +39,30 @@ Answer each with a disposition (PASS / FINDING with severity BLOCKER / HIGH / ME
 ## Decision:
 
 (Reviewer writes the disposition here. Include exact model/version/provider, exact reviewed commit SHA, commands run, and any evidence of failures. Do not mark production release authorized.)
+
+---
+
+## Outcome log (2026-12-23 UTC)
+
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author (log update; reviewer report stored separately and quoted verbatim)
+
+### Prior reviewer routes that did not produce a review
+
+No review was fabricated for any of these attempts. The previously named "Reviewing-Model: Step 5 Preview" in PR #74 was a requested reviewer, not a completed review. Attempts recorded before Flint v1.1:
+
+- Step 5 Preview (`nvidia/stepfun-ai/step-5-preview`, NVIDIA) via available CLI — timed out twice.
+- `claude-sonnet-5-5` (Anthropic) via `claude` CLI — weekly usage limit.
+- `gpt-6` (OpenAI) via `codex` CLI — rejected/not available.
+- GPT-6.3 Astra — expired sign-in.
+- Muse Ember — free-tier limit.
+- OpenRouter `INTELLECT-4 (free)` — provider error.
+
+### Completed independent cross-model review
+
+- **Reviewer identity:** Flint v1.1, model id `recursive/flint-v1.1`, provider `vercel`, tool OpenCode subagent (session `ses_d5e86c173ffeK13Sa2Fdera4I6`). Different model from both authoring models (Big Pickle / `big-pickle` and DeepSeek V4.1 Flash 1214 Free / `deepseek-v4.1-flash-free`, provider `opencode`).
+- **Review 1 — commit `e4e3d32fa2b49bd3a1fc2b96a7140f96326f14dc`:** Verdict FINDING (BLOCKER) + HIGH/MEDIUM/LOW. BLOCKER: RLS migration required `app.tenant_id` but auth/session/OIDC-state/rate-limit/audit and project paths never set it, breaking PostgreSQL login/session/project flows; no real PostgreSQL RLS test. Also flagged rate-limit fail-open, unescaped LIKE wildcards, unbounded extraction, delete ordering risk, duplicate-ID disclosure, missing `storage` extra, CORS missing `X-CSRF-Token`, optional `kid`, Host-derived production redirect URI, missing `X-Request-ID` on 500, frozen session roles, and inaccurate acceptance-matrix claims. Full report: `docs/production/reviews/2026-12-23-e4e3d32-flint-v1.1.md`.
+- **Remediation — commit `9f55cfd047382995d0e5d4044551c47c69cbaebc`:** Wired transaction-local `app.*` GUCs into all store paths; rewrote migration with FORCE RLS and narrow pre-auth policies; added real two-tenant PostgreSQL test (`tests/test_postgres_rls.py`); fixed all BLOCKER/HIGH and actionable MEDIUM/LOW items; added regression tests. Test evidence: Python 294 passed, 4 skipped; PostgreSQL RLS 4 passed; UI 27 passed; typecheck/build/Ruff passed.
+- **Re-review — commit `9f55cfd047382995d0e5d4044551c47c69cbaebc`:** Verdict **PASS**, no unresolved BLOCKER or HIGH. Reviewer independently ran Python suite (294 passed, 4 skipped), PostgreSQL RLS tests (4 passed), Ruff, and psycopg policy/RLS inspection. Reviewer confirmed prior BLOCKER/HIGH and listed MEDIUM/LOW items resolved; filed new MEDIUM/LOW notes N1 (metadata-first delete may orphan object — documented tradeoff R-13), N2 (pre-release migration policy replacement caveat — R-14), N3 (extraction cap rejection semantics — R-15); noted docs/acceptance matrix still needed update. Full report: `docs/production/reviews/2026-12-23-9f55cfd-flint-v1.1.md`.
+- **Docs-only follow-up:** Governance/evidence documents (including this log and stale claims) updated after the code re-review. Final-head docs-only delta confirmation by Flint v1.1 is recorded in PR #74.
+
+This log does not mark production release authorized. Owner-gated dependencies R-01, R-02, R-03, R-09 and backup/restore R-10 remain open; the AI author does not merge its own PR.

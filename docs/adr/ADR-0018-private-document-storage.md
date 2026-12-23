@@ -18,6 +18,8 @@ The existing local document library extracts text in the browser and saved only 
 
 - An approved private bucket and credentials are required before production use (R-03).
 - Upload size and extraction time must be measured against Vercel function limits; larger or governed jobs need background workers in a later increment.
-- PDF parser input is untrusted; validation and resource caps are part of the security review.
+- PDF parser input is untrusted; validation and resource caps are part of the security review. Implemented caps: 500 PDF pages, 2,000,000 extracted characters, 20,000 text passages; over-limit uploads fail closed (422) and clean up row/object (review note N3 / R-15).
+- Implementation tradeoff (review note N1 / R-13): metadata/passage deletion is committed first and private-object removal is best-effort, so a failed object-store delete can leave an orphaned private object not reachable through tenant-scoped APIs. Retention/cleanup tooling for orphaned objects is required before production.
 
 AI-Model: Big Pickle (big-pickle) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Drafted
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) (2026-12-23 implementation note) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author

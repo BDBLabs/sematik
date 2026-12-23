@@ -20,5 +20,7 @@ Project snapshots already use parameterized PostgreSQL/SQLite storage with issue
 - Tenant-isolation acceptance requires actual two-tenant database operations, not only unit tests.
 - Production database and credentials remain an owner dependency (R-02).
 - RLS must be verified on every store that opens PostgreSQL connections.
+- Implementation note (2026-12-23, review notes N2 / R-14): `migrations/0001_rls_postgres.sql` now enables and forces RLS on all 8 tables with narrow pre-auth lookup policies keyed by server-set transaction-local GUCs (`app.tenant_id`, `app.auth_issuer`/`app.auth_subject`, `app.session_digest`, `app.oidc_state_hash`, `app.rate_limit_scope`/`app.rate_limit_key`, `app.auth_event_scope=global`). The policy definitions were rewritten during review before any production database existed; a development database that applied the earlier checksum retains the old policies and fails drift checks, so it must be recreated or have policies replaced manually. Fresh databases get the new policies. Verified on disposable PostgreSQL 16 with non-superuser roles and `sslmode=verify-full` (`tests/test_postgres_rls.py`).
 
 AI-Model: Big Pickle (big-pickle) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Drafted
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) (2026-12-23 implementation note) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author

@@ -2,13 +2,14 @@
 
 Status: DRAFT — monitoring/alerting gates not yet passed.
 
-AI-Model: Big Pickle (big-pickle) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
+AI-Model: Big Pickle (big-pickle) (original) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) (2026-12-23 update) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
 
 ## Service dependencies
 
 | Dependency | Purpose | Configuration | Production status |
 |---|---|---|---|
-| Vercel project `sematik` (`prj_yMXfTbaScXyW2pg1RP0uIVRwo2rn`) | Static UI + Python API function | One-time CLI deployment; no automatic Git integration | Preview verified; production promotion not authorized |
+| Vercel project `sematik` (`prj_yMXfTbaScXyW2pg1RP0uIVRwo2rn`) | Static UI + Python API function | Existing preview Git builds on branch pushes and manual `vercel build`/`vercel deploy --prebuilt`; no production promotion authorized | Preview verified for static shell/health/fail-closed API; production promotion not authorized |
 | Neon PostgreSQL | Projects, identity, audit, document metadata/passages | `SEMATIK_PROJECT_DATABASE_URL` (pooled, TLS verify-full); migration role separate | Preview only; production blocked |
 | Private object storage | Original document bytes | `SEMATIK_OBJECT_STORE` (`local` or `s3`), optional `SEMATIK_OBJECT_DIR`, `SEMATIK_S3_BUCKET`, `SEMATIK_S3_PREFIX` | No approved production bucket |
 | OIDC issuer | User identity | `SEMATIK_OIDC_*` environment variables | No enrolled client |

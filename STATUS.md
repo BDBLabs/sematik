@@ -2,8 +2,9 @@
 
 Status: ACTIVE IMPLEMENTATION — not a production release.
 
-AI-Model: Big Pickle (big-pickle) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
-Exact model version is not exposed by this runtime; `big-pickle` is the most specific available identifier.
+AI-Model: Big Pickle (big-pickle) (checkpoints 1–3) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) (checkpoint 4 update) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
+Exact model version beyond the identifiers above is not exposed by this runtime; those are the most specific available identifiers.
 
 ## Checkpoint 1 — repository reconciliation and deployment topology (2026-12-15)
 
@@ -36,11 +37,24 @@ Exact model version is not exposed by this runtime; `big-pickle` is the most spe
 - Review-Commit-SHA: `6921738206009fd1fc2515e64bf1e3e5936f99ed` (implementation commit) / `5831d7d` (current head).
 - AI author stops at review boundary; will not merge.
 
+## Checkpoint 4 — independent review completed, findings remediated, re-review passed (2026-12-23 UTC)
+
+- Prior review-request attempts (Step 5 Preview timeouts, `claude` CLI weekly limit, `codex` `gpt-6` rejection, GPT-6.3 Astra expired sign-in, Muse Ember free limit, OpenRouter `INTELLECT-4 (free)` provider error) produced no review claim; see `requests/2026-12-15-production-readiness-review.md`.
+- Independent review 1 completed by **Flint v1.1** (`recursive/flint-v1.1`, provider `vercel`, tool OpenCode subagent, session `ses_d5e86c173ffeK13Sa2Fdera4I6`) of exact commit `e4e3d32fa2b49bd3a1fc2b96a7140f96326f14dc`: verdict **FINDING (BLOCKER)** plus HIGH/MEDIUM/LOW findings. Report recorded in `docs/production/reviews/2026-12-23-e4e3d32-flint-v1.1.md`.
+  - BLOCKER / HIGH: RLS migration required `app.tenant_id` but auth/session/OIDC-state/rate-limit/audit and project paths never set it (PostgreSQL login/session/project flows broken); no real PostgreSQL RLS test.
+  - MEDIUM/LOW: rate-limit fail-open; unescaped LIKE wildcards; unbounded PDF/text extraction; delete ordering risk; duplicate 409 leaked `existing_document_id`; missing `storage` extra in Vercel/Docker builds; CORS missing `X-CSRF-Token`; OIDC `kid` optional; production redirect URI Host-derived; 500 lacked `X-Request-ID`; acceptance-matrix test IDs/claims inaccurate; session roles frozen at login.
+- Remediation commit `9f55cfd047382995d0e5d4044551c47c69cbaebc` pushed to `chatgpt/corpus-integration` (AI-Model: DeepSeek V4.1 Flash 1214 Free, provider `opencode`):
+  - `AuthStore` and `ProjectStore` set transaction-local `app.*` GUCs on every PostgreSQL connection; membership role change/deactivation revokes tenant sessions; migration rewritten with FORCE RLS and narrow pre-auth policies keyed by server-set GUCs.
+  - New `tests/test_postgres_rls.py` validated against disposable PostgreSQL 16 with NOSUPERUSER NOBYPASSRLS owner/app roles and `sslmode=verify-full` (4 passed); full Python suite 294 passed, 4 skipped; UI 27 passed; TypeScript/build/Ruff pass.
+  - Fail-closed rate limiter (503), required `kid`, explicit production redirect URI, CORS `X-CSRF-Token`, `X-Request-ID` on 500, LIKE escaping, extraction caps, metadata-first delete, generic duplicate 409, `storage` extra, S3 readiness `boto3` check.
+- Vercel preview for `9f55cfd`: `dpl_EGFMtAW3cF2s2ExZ5VggkJZx9xxm` (`sematik-fwrqawy68-bagel-tech.vercel.app`, branch alias `sematik-git-chatgpt-corpus-integration-bagel-tech.vercel.app`), Ready; plain curl 302 Deployment Protection; authorized `vercel curl` verified UI HTML/asset 200, `/api/v1/health` 200 JSON, unauthenticated protected routes 503 fail-closed; no synthetic records uploaded.
+- Independent re-review by **Flint v1.1** of exact head `9f55cfd047382995d0e5d4044551c47c69cbaebc`: **PASS** — no unresolved BLOCKER/HIGH; reviewer independently ran Python suite (294 passed, 4 skipped), PostgreSQL RLS tests (4 passed), Ruff, and psycopg policy inspection. New MEDIUM/LOW notes recorded: N1 metadata-first delete may orphan object on object-store failure (documented tradeoff, R-13); N2 rewritten migration policy re-run caveat for any DB with prior checksum (R-14; no production DB exists); N3 extraction caps reject oversized uploads 422 with cleanup rather than partial extraction (R-15). Report recorded in `docs/production/reviews/2026-12-23-9f55cfd-flint-v1.1.md`.
+- Governance/evidence docs updated in the follow-up docs-only commit: `ACCEPTANCE_MATRIX.md`, `STATUS.md`, `VERIFICATION.md`, `AGENT_ROSTER.md`, `RISKS.md`, `DECISIONS.md`, `SECURITY_ASSESSMENT.md`, `RELEASE_CERTIFICATE.md`, `DEPLOYMENT_RECORD.md`, `INFRASTRUCTURE_INVENTORY.md`, `OPERATIONAL_RUNBOOK.md`, ADR-0018/0019 notes, and the review request log. Final-head docs-only delta confirmation by Flint v1.1 is recorded in PR #74.
+- PR #74 remains OPEN/draft. The AI author does not merge its own PR. Owner-gated dependencies remain: R-01 production OIDC enrollment, R-02 production PostgreSQL/credentials, R-03 production private object storage, R-09 release authorization, backup/restore verification, and production deployment. Production `sematik.bageltech.net` still serves an older deployment.
+
 ## Next actionable work
 
-1. **Await independent cross-model review** by Step 5 Preview (nvidia/stepfun-ai/step-5-preview) of commit `6921738`/`5831d7d` (reviewer to record model, version, provider, reviewed SHA, commands, findings in GitHub review or `AGENT_ROSTER.md`).
-2. Remediate any blocking review findings.
-3. Obtain re-review if material changes required.
-4. Deploy isolated preview from reviewed SHA and verify with `vercel curl`.
-5. Update acceptance matrix and release certificate.
-6. Escalate remaining owner-gated items (R-01, R-02, R-03, release authorization).
+1. Owner/authorized maintainer merges PR #74 after confirming the exact final head SHA and the recorded review evidence; the AI author stops at the review boundary and cannot self-merge.
+2. Owner decisions/credentials for R-01 (OIDC issuer/client), R-02 (production database/least-privilege roles), R-03 (private object storage), and R-09 (release authorization).
+3. Apply migrations to the production database with the migration role, verify backup/restore, deploy staged/production, and verify with authorized checks.
+4. Follow-up (non-blocking) items: browser E2E automation, monitoring/alerting (R-06/operational gate), orphan-object cleanup tooling (R-13), migration checksum/policy reconciliation procedure (R-14), UI Analysis persistence copy (R-16), and conversion approval governance (R-11).
