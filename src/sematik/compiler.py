@@ -15,13 +15,13 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .mapping import Mapping
 from .model import Assertion, DerivationStatus, Provenance
 
 if TYPE_CHECKING:
-    from .control import VerifiedApproval
+    from .approval import VerifiedApproval
 
 
 class CompilationError(Exception):
@@ -291,8 +291,8 @@ def compile_mapping(mapping: Mapping, steps: list[PlanStep],
             raise CompilationError(
                 f"approval mapping digest mismatch: approval has {approval.mapping_digest}, "
                 f"mapping has {mapping.digest()}")
-        if approval.plan_digest:  # Could be empty if not yet compiled
-            # Plan digest not yet known, will be set later
+        if approval.plan_digest:
+            # The plan is compiled below; compare after construction, not before.
             pass
     
     frozen = tuple(steps)
@@ -313,6 +313,11 @@ def compile_mapping(mapping: Mapping, steps: list[PlanStep],
         mapping_version=mapping.version,
         approval_digest=approval.approval_digest if approval else "",
     )
+    if approval is not None and approval.plan_digest != plan.digest():
+        raise CompilationError(
+            f"approval plan digest mismatch: approval has {approval.plan_digest}, "
+            f"plan has {plan.digest()}"
+        )
     return plan
 
 

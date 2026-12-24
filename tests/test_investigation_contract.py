@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 
 import pytest
+
 from sematik.egress import (
     DataClassification,
     EgressDestination,
@@ -252,6 +253,22 @@ def test_execution_and_assurance_modules_do_not_import_discovery_services():
     assert violations == []
 
 
+def test_compiler_and_runner_do_not_import_control_store():
+    for filename in ("compiler.py", "runner.py"):
+        tree = ast.parse((SOURCE / filename).read_text())
+        violations = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module.startswith(("sematik.control", ".control")):
+                    violations.append(f"{filename}: from {module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("sematik.control"):
+                        violations.append(f"{filename}: import {alias.name}")
+        assert violations == []
+
+
 def test_retrieval_evaluation_reports_recall_and_misses():
     cases = [
         RetrievalCase(
@@ -320,7 +337,7 @@ def test_evidence_digest_stable_across_hash_seeds():
             "print(_digest({'tags': {'a','b','c'}, 'n': 1}))")
     outs = set()
     for seed in ("0", "1", "42"):
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True,
+        r = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True,
                            text=True,
                            env={"PYTHONHASHSEED": seed, "PYTHONPATH": "src",
                                 "PATH": "/usr/bin:/bin"},
