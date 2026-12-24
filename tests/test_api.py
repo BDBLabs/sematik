@@ -153,6 +153,36 @@ def test_mapping_digest():
     assert info["structural_problems"] == []
 
 
+def test_governed_compile_requires_approval_id():
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    r = client.post("/api/v1/compile", json={"mapping": m, "steps": steps[:1]})
+    assert r.status_code == 400
+    assert "approval_id" in r.json()["detail"]
+
+
+def test_governed_sql_requires_approval_id():
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    copy_steps = [step for step in steps if step["op"] == "copy"]
+    r = client.post("/api/v1/compile-sql", json={
+        "mapping": m,
+        "steps": copy_steps,
+        "source_table": "legacy_parcel",
+        "dialect": "postgres",
+    })
+    assert r.status_code == 400
+    assert "approval_id" in r.json()["detail"]
+
+
+def test_governed_execute_requires_approval_id(rows):
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    r = client.post("/api/v1/execute", json={"mapping": m, "steps": steps[:1], "rows": rows[:1]})
+    assert r.status_code == 400
+    assert "approval_id" in r.json()["detail"]
+
+
 def test_compile_python_plan():
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()

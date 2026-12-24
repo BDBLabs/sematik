@@ -210,8 +210,17 @@ class SQLiteControlStore:
 
     def append(self, event: ControlEvent) -> str:
         """Append an event, return its id."""
-        event_id = event.id()
         seq = self._next_seq()
+        previous = self._conn.execute(
+            "SELECT id FROM events WHERE subject = ? ORDER BY seq DESC LIMIT 1",
+            (event.subject,),
+        ).fetchone()
+        expected_prev = previous[0] if previous else None
+        if event.prev not in (None, "", expected_prev):
+            raise ValueError("Control event prev does not match the subject chain")
+        if event.prev in (None, ""):
+            object.__setattr__(event, "prev", expected_prev)
+        event_id = event.id()
         self._conn.execute(
             "INSERT INTO events (id, kind, subject, actor, payload, prev, recorded_at, seq) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -297,6 +306,165 @@ class SQLiteControlStore:
     def close(self):
         """Close the database connection."""
         self._conn.close()
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL tenant-scoped implementation
+# ---------------------------------------------------------------------------
+
+class PostgresControlStore:
+    """Tenant-scoped PostgreSQL Control event store (ADR-0008, ADR-0019)."""
+
+    def __init__(self, *, postgres_dsn: str):
+        if not isinstance(postgres_dsn, str) or not postgres_dsn.strip():
+            raise ValueError("postgres_dsn is required")
+        self.postgres_dsn = postgres_dsn
+
+    def connection(self, tenant_id: str):
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("tenant_id is required")
+        import psycopg
+        from psycopg.rows import dict_row
+
+        from .db import postgres_sslrootcert
+
+        conn = psycopg.connect(
+            self.postgres_dsn,
+            connect_timeout=5,
+            sslmode="verify-full",
+            sslrootcert=postgres_sslrootcert(),
+            row_factory=dict_row,
+        )
+        conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        return conn
+
+    def initialize(self):
+        """Schema creation is migration-owned; this method performs no DDL."""
+        return None
+
+    def append(self, event: ControlEvent, *, tenant_id: str, issuer: str, actor_id: str) -> str:
+        if not all(isinstance(value, str) and value for value in (tenant_id, issuer, actor_id)):
+            raise ValueError("tenant_id, issuer, and actor_id are required")
+        conn = self.connection(tenant_id)
+        try:
+            with conn:
+                with conn.transaction():
+                    row = conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM sematik_control_events_v1 "
+                        "WHERE tenant_id = %s",
+                        (tenant_id,),
+                    ).fetchone()
+                    seq = int(row["next_seq"])
+                    previous = conn.execute(
+                        "SELECT id FROM sematik_control_events_v1 "
+                        "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
+                        (tenant_id, event.subject),
+                    ).fetchone()
+                    expected_prev = previous["id"] if previous else None
+                    if event.prev not in (None, "", expected_prev):
+                        raise ValueError("Control event prev does not match the subject chain")
+                    if event.prev in (None, ""):
+                        object.__setattr__(event, "prev", expected_prev)
+                    event_id = event.id()
+                    conn.execute(
+                        "INSERT INTO sematik_control_events_v1 "
+                        "(tenant_id, issuer, actor_id, id, kind, subject, actor, payload, prev, recorded_at, seq) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        (tenant_id, issuer, actor_id, event_id, event.kind.value,
+                         event.subject, event.actor, json.dumps(event.payload), event.prev,
+                         event.recorded_at, seq),
+                    )
+            return event_id
+        finally:
+            conn.close()
+
+    def get(self, event_id: str, *, tenant_id: str) -> ControlEvent | None:
+        conn = self.connection(tenant_id)
+        try:
+            row = conn.execute(
+                "SELECT id, kind, subject, actor, payload, prev, recorded_at, seq "
+                "FROM sematik_control_events_v1 WHERE id = %s",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_event(row)
+        finally:
+            conn.close()
+
+    def resolve_subject(self, subject: str, *, tenant_id: str) -> list[str]:
+        conn = self.connection(tenant_id)
+        try:
+            rows = conn.execute(
+                "SELECT id FROM sematik_control_events_v1 WHERE subject = %s ORDER BY seq",
+                (subject,),
+            ).fetchall()
+            return [row["id"] for row in rows]
+        finally:
+            conn.close()
+
+    def latest_approval(self, mapping_digest: str, *, tenant_id: str) -> MappingApproved | None:
+        conn = self.connection(tenant_id)
+        try:
+            row = conn.execute(
+                "SELECT id, kind, subject, actor, payload, prev, recorded_at, seq "
+                "FROM sematik_control_events_v1 WHERE kind = %s AND subject = %s "
+                "ORDER BY seq DESC LIMIT 1",
+                (EventKind.MAPPING_APPROVED.value, f"mapping:{mapping_digest}"),
+            ).fetchone()
+            if row is None:
+                return None
+            event = self._row_to_event(row)
+            return event if isinstance(event, MappingApproved) else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_event(row: dict[str, Any]) -> ControlEvent:
+        kind = EventKind(row["kind"])
+        payload = json.loads(row["payload"])
+        if kind == EventKind.MAPPING_APPROVED:
+            event = MappingApproved(
+                kind=kind,
+                subject=row["subject"], actor=row["actor"], payload=payload,
+                prev=row["prev"], recorded_at=float(row["recorded_at"]), seq=int(row["seq"]),
+                mapping_digest=payload.get("mapping_digest", ""),
+                plan_digest=payload.get("plan_digest", ""),
+                golden_run_id=payload.get("golden_run_id", ""),
+                evidence_ids=tuple(payload.get("evidence_ids", [])),
+                resolved_question_ids=tuple(payload.get("resolved_question_ids", [])),
+                approver=payload.get("approver", ""),
+                policy_id=payload.get("policy_id", ""),
+                signature=payload.get("signature"),
+            )
+        else:
+            event = ControlEvent(
+                kind=kind, subject=row["subject"], actor=row["actor"], payload=payload,
+                prev=row["prev"], recorded_at=float(row["recorded_at"]), seq=int(row["seq"]),
+            )
+        if event.id() != row["id"]:
+            raise ValueError(f"stored event ID mismatch for {row['id']}")
+        return event
+
+
+class ScopedControlStore:
+    """Adapter exposing a PostgreSQL store as the unscoped verification protocol."""
+
+    def __init__(self, store: PostgresControlStore, *, tenant_id: str):
+        self.store = store
+        self.tenant_id = tenant_id
+
+    def get(self, event_id: str) -> ControlEvent | None:
+        return self.store.get(event_id, tenant_id=self.tenant_id)
+
+    def resolve_subject(self, subject: str) -> list[str]:
+        return self.store.resolve_subject(subject, tenant_id=self.tenant_id)
+
+    def append(self, event: ControlEvent) -> str:
+        raise RuntimeError("append requires issuer and actor context")
+
+    def latest_approval(self, mapping_digest: str) -> MappingApproved | None:
+        return self.store.latest_approval(mapping_digest, tenant_id=self.tenant_id)
 
 
 # ---------------------------------------------------------------------------

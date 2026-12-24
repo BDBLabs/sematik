@@ -9,6 +9,7 @@ Run locally:  uvicorn api.main:app --reload --port 8000
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from sematik.compiler import (
     PlanStep,
     compile_mapping,
     compile_mapping_to_sql,
+    sql_plan_digest,
 )
 from sematik.discovery import (
     candidate_relationships,
@@ -316,6 +318,19 @@ def _database_ready() -> bool:
         return False
 
 
+def _configured_control_store():
+    """Return a durable Control store only for configured PostgreSQL.
+
+    Governance is unavailable unless the project database is PostgreSQL and
+    the tenant-scoped control table/migration is installed.
+    """
+    dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
+    if not dsn:
+        return None
+    from sematik.control import PostgresControlStore
+    return PostgresControlStore(postgres_dsn=dsn)
+
+
 def _object_storage_ready() -> bool:
     """Configuration probe; private bucket contents are never exposed."""
     # The document store selects its backend with SEMATIK_OBJECT_STORE.
@@ -434,11 +449,38 @@ def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
 
 
 @app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
-def compile(mapping: MappingIn, steps: list[StepIn], approval_id: str | None = None) -> dict[str, Any]:
+def compile(request: Request,
+            mapping: MappingIn, steps: list[StepIn], approval_id: str | None = None,
+            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
     """Compile an approved Mapping + steps into an executable TransformationPlan."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    store = _configured_control_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    m = _to_mapping(mapping)
+    try:
+        plan = compile_mapping(m, [_to_step(s) for s in steps], demo=True)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from sematik.control import ScopedControlStore, verify_approval
+    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
+    token, problems = verify_approval(
+        scoped, approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+    )
+    if token is None:
+        raise HTTPException(status_code=403, detail="; ".join(problems))
+    try:
+        governed = compile_mapping(m, [_to_step(s) for s in steps], approval=token)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "approval_id": approval_id,
+        "plan_digest": governed.digest(),
+        "mapping_digest": governed.mapping_digest,
+        "target_artifact": governed.target_artifact,
+        "steps": [{"op": s.op, "args": dict(s.args)} for s in governed.steps],
+    }
 
 
 @app.post("/api/v1/demo/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
@@ -463,14 +505,40 @@ def demo_compile_sql(mapping: MappingIn, steps: list[StepIn],
 
 
 @app.post("/api/v1/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
-def compile_sql(mapping: MappingIn, steps: list[StepIn],
+def compile_sql(request: Request,
+                mapping: MappingIn, steps: list[StepIn],
                 source_table: str = Body(...),
                 dialect: str = Body("postgres"),
-                approval_id: str | None = None) -> dict[str, Any]:
+                approval_id: str | None = None,
+                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
     """Governed SQL lowering; control-store resolution is required."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    store = _configured_control_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    m = _to_mapping(mapping)
+    sql_steps = [_to_step(s) for s in steps]
+    try:
+        sql = compile_mapping_to_sql(m, sql_steps, source_table=source_table,
+                                     dialect=dialect, demo=True)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from sematik.control import ScopedControlStore, verify_approval
+    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
+    plan = compile_mapping(m, sql_steps, demo=True)
+    sql_digest = sql_plan_digest(m, sql_steps, source_table=source_table, dialect=dialect)
+    token, problems = verify_approval(
+        scoped, approval_id, m.digest(), sql_digest, artifact=m.source_artifact,
+    )
+    if token is None:
+        raise HTTPException(status_code=403, detail="; ".join(problems))
+    try:
+        sql = compile_mapping_to_sql(m, sql_steps, source_table=source_table,
+                                     dialect=dialect, approval=token)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"approval_id": approval_id, "sql": sql}
 
 
 # ---------------------------------------------------------------------------
@@ -513,17 +581,31 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
 
 
 @app.post("/api/v1/execute", dependencies=[Depends(require_action("conversion:execute"))])
-def execute(payload: ExecutionPayload) -> dict[str, Any]:
+def execute(request: Request,
+            payload: ExecutionPayload,
+            principal: Annotated[Principal, Depends(require_action("conversion:execute"))]) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
     m = _to_mapping(payload.mapping)
     if not payload.approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    store = _configured_control_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
 
-    # Reached only when a configured Control store supplies VerifiedApproval.
     steps = [_to_step(s) for s in payload.steps]
     try:
-        plan = compile_mapping(m, steps)
+        plan = compile_mapping(m, steps, demo=True)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from sematik.control import ScopedControlStore, verify_approval
+    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
+    token, problems = verify_approval(
+        scoped, payload.approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+    )
+    if token is None:
+        raise HTTPException(status_code=403, detail="; ".join(problems))
+    try:
+        plan = compile_mapping(m, steps, approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
@@ -534,6 +616,7 @@ def execute(payload: ExecutionPayload) -> dict[str, Any]:
             engine_version="0.0.1",
             provenance_of=lambda r: Provenance(
                 source_system="api", source_record=str(r.get("_id", "?"))),
+            approval=token,
             golden=payload.golden,
             require_golden=payload.require_golden,
         )
