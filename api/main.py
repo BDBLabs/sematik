@@ -122,6 +122,8 @@ class HypothesisIn(BaseModel):
 class ExecutionPayload(BaseModel):
     mapping: MappingIn
     steps: list[StepIn]
+    approval_id: str | None = None
+    synthetic: bool = False
     rows: list[dict[str, Any]]
     source_snapshot: str = "api-run"
     domain_pack_version: str = "cpasf@0.1.0"
@@ -409,20 +411,21 @@ def mapping_digest(m: MappingIn) -> dict[str, Any]:
     return {
         "digest": mapping.digest(),
         "complete": mapping.complete(),
-        "approved": mapping.approved(),
-        "approval_problems": mapping.approval_problems(),
+        "structural_complete": mapping.approved(),
+        "structural_problems": mapping.structural_problems(),
     }
 
 
-@app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
-def compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
-    """Compile an approved Mapping + steps into an executable TransformationPlan."""
+@app.post("/api/v1/demo/compile", dependencies=[Depends(require_action("conversion:plan"))])
+def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
+    """Synthetic, explicitly unverified compile-only demo route."""
     m = _to_mapping(mapping)
     try:
-        plan = compile_mapping(m, [_to_step(s) for s in steps])
+        plan = compile_mapping(m, [_to_step(s) for s in steps], demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
+        "approval": "demo-unverified",
         "plan_digest": plan.digest(),
         "target_artifact": plan.target_artifact,
         "mapping_digest": plan.mapping_digest,
@@ -430,8 +433,16 @@ def compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
     }
 
 
-@app.post("/api/v1/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
-def compile_sql(mapping: MappingIn, steps: list[StepIn],
+@app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
+def compile(mapping: MappingIn, steps: list[StepIn], approval_id: str | None = None) -> dict[str, Any]:
+    """Compile an approved Mapping + steps into an executable TransformationPlan."""
+    if not approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+
+
+@app.post("/api/v1/demo/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
+def demo_compile_sql(mapping: MappingIn, steps: list[StepIn],
                 source_table: str = Body(...),
                 dialect: str = Body("postgres")) -> dict[str, Any]:
     """Lower a plan to an equivalent SQL SELECT (spec §19, issue #30).
@@ -444,20 +455,72 @@ def compile_sql(mapping: MappingIn, steps: list[StepIn],
         sql = compile_mapping_to_sql(
             m, [_to_step(s) for s in steps], source_table=source_table,
             dialect=dialect,
+            demo=True,
         )
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"sql": sql}
+    return {"approval": "demo-unverified", "sql": sql}
+
+
+@app.post("/api/v1/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
+def compile_sql(mapping: MappingIn, steps: list[StepIn],
+                source_table: str = Body(...),
+                dialect: str = Body("postgres"),
+                approval_id: str | None = None) -> dict[str, Any]:
+    """Governed SQL lowering; control-store resolution is required."""
+    if not approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
 
 
 # ---------------------------------------------------------------------------
 # Execution plane — execute → reconcile → manifest
 # ---------------------------------------------------------------------------
 
+@app.post("/api/v1/demo/execute", dependencies=[Depends(require_action("conversion:execute"))])
+def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
+    """Synthetic, explicitly unverified demo execution route."""
+    if not payload.synthetic:
+        raise HTTPException(status_code=400, detail="synthetic=true is required for demo execution")
+    m = _to_mapping(payload.mapping)
+    steps = [_to_step(s) for s in payload.steps]
+    try:
+        plan = compile_mapping(m, steps, demo=True)
+        run = run_conversion(
+            payload.rows, plan, m,
+            source_snapshot=payload.source_snapshot,
+            domain_pack_version=payload.domain_pack_version,
+            engine_version="0.0.1",
+            provenance_of=lambda r: Provenance(
+                source_system="api", source_record=str(r.get("_id", "?"))),
+            demo=True,
+            golden=payload.golden,
+            require_golden=payload.require_golden,
+        )
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "approval": "demo-unverified",
+        "converted": run.converted,
+        "rejected": run.rejected,
+        "total": run.total_records,
+        "outputs": run.outputs,
+        "exceptions": [vars(e) for e in run.exceptions],
+        "assertions": [],
+        "manifest_hash": run.manifest_hash(),
+        "plan_digest": plan.digest(),
+    }
+
+
 @app.post("/api/v1/execute", dependencies=[Depends(require_action("conversion:execute"))])
 def execute(payload: ExecutionPayload) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
     m = _to_mapping(payload.mapping)
+    if not payload.approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+
+    # Reached only when a configured Control store supplies VerifiedApproval.
     steps = [_to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps)

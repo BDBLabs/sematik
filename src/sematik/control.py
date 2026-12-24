@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import secrets
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -303,11 +304,16 @@ class SQLiteControlStore:
 # ---------------------------------------------------------------------------
 
 def verify_approval(store: ControlStore, approval_id: str,
-                    mapping_digest: str, plan_digest: str) -> tuple[VerifiedApproval | None, list[str]]:
+                    mapping_digest: str, plan_digest: str, *,
+                    artifact: str = "") -> tuple[VerifiedApproval | None, list[str]]:
     """Verify an approval and return a VerifiedApproval token (ADR-0008 §3).
 
     Returns (token, problems) - token is None if verification fails.
     """
+    if not artifact.strip():
+        return None, ["artifact is required for approval verification"]
+    if not artifact or not artifact.strip():
+        return None, ["artifact is required for approval verification"]
     event = store.get(approval_id)
     if event is None:
         return None, ["approval event not found"]
@@ -320,6 +326,11 @@ def verify_approval(store: ControlStore, approval_id: str,
         return None, ["failed to reconstruct MappingApproved event"]
 
     problems = []
+
+    if not mapping_digest:
+        problems.append("mapping digest is empty")
+    if not plan_digest:
+        problems.append("plan digest is empty")
 
     # Verify mapping digest matches
     if event.mapping_digest != mapping_digest:
@@ -358,6 +369,8 @@ def verify_approval(store: ControlStore, approval_id: str,
             problems.append(f"evidence event {eid} not found")
         elif evidence.kind != EventKind.EVIDENCE_ATTACHED:
             problems.append(f"evidence event {eid} has wrong event kind")
+        elif evidence.payload.get("mapping_digest") != event.mapping_digest:
+            problems.append(f"evidence event {eid} is unrelated to mapping")
 
     # Resolved-question references must exist and themselves be resolved.
     if not event.resolved_question_ids:
@@ -368,6 +381,66 @@ def verify_approval(store: ControlStore, approval_id: str,
             problems.append(f"question event {qid} not found")
         elif question.kind != EventKind.QUESTION_RESOLVED:
             problems.append(f"question event {qid} is not resolved")
+        else:
+            question_mapping = question.payload.get("mapping_digest")
+            resolution = question.payload.get("resolution")
+            if question_mapping != event.mapping_digest:
+                problems.append(f"question event {qid} is unrelated to mapping")
+            if not isinstance(resolution, str) or not resolution.strip():
+                problems.append(f"question event {qid} has no resolution")
+
+    # A CONTRADICTS evidence item must be cited by a resolved question.
+    cited_evidence_ids: set[str] = set()
+    for qid in event.resolved_question_ids:
+        question = store.get(qid)
+        if question is not None:
+            for cited in question.payload.get("cited_evidence_ids", []):
+                if isinstance(cited, str) and cited:
+                    cited_evidence_ids.add(cited)
+    for eid in event.evidence_ids:
+        evidence = store.get(eid) if eid else None
+        if evidence is not None and evidence.kind == EventKind.EVIDENCE_ATTACHED:
+            if str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS":
+                if eid not in cited_evidence_ids:
+                    problems.append(f"contradicting evidence {eid} is not cited by a resolved question")
+
+    # Discover all contradicting evidence for this mapping, including evidence
+    # omitted from the approval's evidence_ids list.
+    for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
+        for eid in store.resolve_subject(subject_id):
+            evidence = store.get(eid)
+            if evidence is not None and evidence.kind == EventKind.EVIDENCE_ATTACHED:
+                if str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS":
+                    if eid not in cited_evidence_ids:
+                        problems.append(f"contradicting evidence {eid} is not cited by a resolved question")
+
+    # Every raised question touching the artifact must have a resolution for
+    # the same question identity and artifact.
+    if artifact:
+        raised_question_ids: set[str] = set()
+        resolved_question_ids: set[str] = set()
+        for subject_id in (f"artifact:{artifact}", artifact):
+            for eid in store.resolve_subject(subject_id):
+                subject_event = store.get(eid)
+                if subject_event is None:
+                    continue
+                question_id = subject_event.payload.get("question_id")
+                if not question_id:
+                    question_id = eid
+                if subject_event.kind == EventKind.QUESTION_RAISED:
+                    raised_question_ids.add(str(question_id))
+                elif subject_event.kind == EventKind.QUESTION_RESOLVED:
+                    resolution = subject_event.payload.get("resolution")
+                    question_mapping = subject_event.payload.get("mapping_digest")
+                    if not isinstance(resolution, str) or not resolution.strip():
+                        problems.append(f"question event {eid} has no resolution")
+                    elif question_mapping != event.mapping_digest:
+                        problems.append(f"question event {eid} is unrelated to mapping")
+                    else:
+                        resolved_question_ids.add(str(question_id))
+        unresolved = raised_question_ids - resolved_question_ids
+        if unresolved:
+            problems.append("unresolved question(s) touching artifact: " + ", ".join(sorted(unresolved)))
 
     # Any revocation event for this approval blocks verification.
     for subject_id in (f"approval:{approval_id}", approval_id):
@@ -379,11 +452,15 @@ def verify_approval(store: ControlStore, approval_id: str,
     if problems:
         return None, problems
 
-    return VerifiedApproval(
-        approval_id=approval_id,
-        mapping_digest=event.mapping_digest,
-        plan_digest=event.plan_digest,
-        approver=event.approver,
-        policy_id=event.policy_id,
-        approval_digest=event.id(),
-    ), []
+    token = object.__new__(VerifiedApproval)
+    object.__setattr__(token, "approval_id", approval_id)
+    object.__setattr__(token, "mapping_digest", event.mapping_digest)
+    object.__setattr__(token, "plan_digest", event.plan_digest)
+    object.__setattr__(token, "approver", event.approver)
+    object.__setattr__(token, "policy_id", event.policy_id)
+    object.__setattr__(token, "approval_digest", event.id())
+    nonce = secrets.token_hex(32)
+    object.__setattr__(token, "_nonce", nonce)
+    from .approval import _ISSUED_TOKENS
+    _ISSUED_TOKENS[id(token)] = token
+    return token, []

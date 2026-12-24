@@ -1,5 +1,8 @@
 # ADR-0008: Control store and approval records
 
+See ADR-0022 for the strengthened verified-token issuance, artifact, contradiction,
+SQL binding, and demo-boundary requirements.
+
 Date: 2026-10-10
 Status: Accepted (owner directive, 2026-11-27)
 

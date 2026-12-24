@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .approval import VerifiedApproval, is_issued_token
 from .compiler import (
     CompilationError,
     ConversionUngecognizable,
@@ -54,6 +55,8 @@ class ConversionRun:
     outputs: list[dict[str, Any]] = field(default_factory=list)
     assertions: list[Assertion] = field(default_factory=list)
     golden: dict[str, Any] | None = None
+    approval_digest: str = ""
+    approval_digest: str = ""
 
     def manifest_hash(self) -> str:
         """Content-bound manifest: covers the executed plan, the source rows
@@ -69,6 +72,8 @@ class ConversionRun:
             "exceptions": _digest([vars(e) for e in self.exceptions]),
             "assertions": _digest([a.fingerprint() for a in self.assertions]),
             "golden_ok": None if self.golden is None else self.golden.get("ok"),
+            "approval_digest": self.approval_digest,
+            "approval_digest": self.approval_digest,
         }
         return _digest(payload)
 
@@ -93,9 +98,22 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                    mapping: Mapping, *, source_snapshot: str,
                    domain_pack_version: str, engine_version: str,
                    provenance_of: Callable[[dict[str, Any]], Provenance | None],
+                   approval: Any = None,
+                   demo: bool = False,
                    golden: list[dict[str, Any]] | None = None,
                    require_golden: bool = False) -> ConversionRun:
-    problems = mapping.approval_problems()
+    if approval is not None and (
+        not isinstance(approval, VerifiedApproval)
+        or not is_issued_token(approval)
+    ):
+        raise CompilationError("verified approval token is required")
+    if approval is None and not demo:
+        raise CompilationError("verified approval token is required for governed execution")
+    if approval is not None and approval.mapping_digest != mapping.digest():
+        raise CompilationError("approval is not bound to the current mapping")
+    if approval is not None and approval.plan_digest != plan.digest():
+        raise CompilationError("approval is not bound to the current plan")
+    problems = mapping.structural_problems()
     if problems:
         raise CompilationError("cannot run an unapproved mapping: " + "; ".join(problems))
     if not plan.bound_to(mapping):
@@ -117,6 +135,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         domain_pack_version=domain_pack_version,
         engine_version=engine_version,
         plan_digest=plan.digest(),
+        approval_digest=approval.approval_digest if approval is not None else "",
     )
     source_hash = hashlib.sha256()
 

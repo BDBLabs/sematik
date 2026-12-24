@@ -15,13 +15,11 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from .approval import VerifiedApproval, is_issued_token
 from .mapping import Mapping
 from .model import Assertion, DerivationStatus, Provenance
-
-if TYPE_CHECKING:
-    from .approval import VerifiedApproval
 
 
 class CompilationError(Exception):
@@ -124,9 +122,7 @@ class TransformationPlan:
             "mapping_digest": self.mapping_digest,
             "target": self.target_artifact,
             "steps": [{"op": s.op, "args": _canon(s.args)} for s in self.steps],
-            "approved_by": self.approved_by, "approval_ref": self.approval_ref,
             "mapping_version": self.mapping_version,
-            "approval_digest": self.approval_digest,
         }, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -266,7 +262,8 @@ def _apply(step: PlanStep, row: dict[str, Any], out: dict[str, Any]) -> dict[str
 
 
 def compile_mapping(mapping: Mapping, steps: list[PlanStep], 
-                    approval: VerifiedApproval | None = None) -> TransformationPlan:
+                    approval: VerifiedApproval | None = None,
+                    *, demo: bool = False) -> TransformationPlan:
     """Compile a mapping with steps into a deterministic plan (spec §19).
 
     Args:
@@ -281,12 +278,19 @@ def compile_mapping(mapping: Mapping, steps: list[PlanStep],
     Raises:
         CompilationError: If mapping is not approved or has structural problems
     """
-    problems = mapping.approval_problems()
+    problems = mapping.structural_problems()
     if problems:
-        raise CompilationError("mapping must be approved before compilation: " + "; ".join(problems))
-    
-    # If approval token provided, verify integrity (ADR-0008 §3)
+        raise CompilationError("mapping must be structurally approved before compilation: " + "; ".join(problems))
+
+    # Governed compilation requires an immutable token issued by verification.
+    # Demo mode is explicitly opt-in for synthetic/local use only.
+    if approval is None and not demo:
+        raise CompilationError("verified approval token is required for governed compilation")
+
+    # Verify the token identity before constructing the plan.
     if approval is not None:
+        if not isinstance(approval, VerifiedApproval) or not is_issued_token(approval):
+            raise CompilationError("verified approval token is required")
         if approval.mapping_digest != mapping.digest():
             raise CompilationError(
                 f"approval mapping digest mismatch: approval has {approval.mapping_digest}, "
@@ -387,7 +391,9 @@ def _sanitize_for_comment(value: Any) -> str:
 
 
 def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
-                           source_table: str, dialect: str = "postgres") -> str:
+                           source_table: str, dialect: str = "postgres",
+                           approval: VerifiedApproval | None = None,
+                           demo: bool = False) -> str:
     """Emit an equivalent SELECT for the deterministic plan (spec §19:
     the compiler must be able to generate SQL, not only Python). The SQL is
     a *read-only* compilation of the mapping — traceability is preserved by
@@ -401,9 +407,13 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
     characters are handled correctly.  Metadata embedded in SQL single-line
     comments is sanitized to strip control characters, preventing
     comment-injection from user-provided Mapping fields."""
-    problems = mapping.approval_problems()
-    if problems:
-        raise CompilationError("mapping must be approved before compilation: " + "; ".join(problems))
+    if approval is None and not demo:
+        raise CompilationError("verified approval token is required for governed SQL compilation")
+    if approval is not None:
+        if not isinstance(approval, VerifiedApproval) or not is_issued_token(approval):
+            raise CompilationError("verified approval token is required")
+        if approval.mapping_digest != mapping.digest():
+            raise CompilationError("approval is not bound to the current mapping")
     if dialect not in _SQL_DIALECTS:
         raise CompilationError(f"unsupported SQL dialect: {dialect!r}")
     select_exprs: list[str] = []
@@ -441,6 +451,27 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
             raise CompilationError(f"no SQL lowering for op {step.op}")
     if not select_exprs:
         raise CompilationError("no compilable steps")
+    sql_payload = json.dumps({
+        "mapping_digest": mapping.digest(),
+        "target": mapping.target_artifact,
+        "steps": [{"op": s.op, "args": _canon(s.args)} for s in steps],
+        "source_table": source_table,
+        "dialect": dialect,
+    }, sort_keys=True, default=str)
+    sql_plan_digest = hashlib.sha256(sql_payload.encode()).hexdigest()
+
+    sql_plan = TransformationPlan(
+        mapping_id=mapping.id,
+        mapping_digest=mapping.digest(),
+        target_artifact=mapping.target_artifact,
+        steps=tuple(steps),
+        approved_by=mapping.approved_by,
+        approval_ref=mapping.approval_ref,
+        mapping_version=mapping.version,
+        approval_digest=approval.approval_digest if approval is not None else "",
+    )
+    if approval is not None and approval.plan_digest != sql_plan_digest:
+        raise CompilationError("approval is not bound to the current SQL plan")
     digest = mapping.digest()
     table = quote_ident(source_table, dialect)
     # Sanitize user-provided values before embedding in SQL comments —

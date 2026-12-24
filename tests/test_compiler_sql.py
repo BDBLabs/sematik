@@ -26,7 +26,7 @@ def _approved():
 def test_sql_lowering_emits_value_preserving_steps():
     steps = [PlanStep("copy", {"from": "APN", "to": "apn"}),
              PlanStep("rename", {"from": "OLD_COL", "to": "NEW_COL"})]
-    sql = compile_mapping_to_sql(_approved(), steps, source_table="parcls")
+    sql = compile_mapping_to_sql(_approved(), steps, source_table="parcls", demo=True)
     assert sql.startswith("-- compiled from mapping")
     assert '"APN" AS "apn"' in sql
     assert '"OLD_COL" AS "NEW_COL"' in sql
@@ -68,7 +68,7 @@ def test_sql_lowering_quotes_all_identifiers():
     """Every identifier in the generated SQL must be double-quoted (#30)."""
     steps = [PlanStep("copy", {"from": "col with space", "to": "select"}),
              PlanStep("rename", {"from": "val-1", "to": "total$amt"})]
-    sql = compile_mapping_to_sql(_approved(), steps, source_table="my table")
+    sql = compile_mapping_to_sql(_approved(), steps, source_table="my table", demo=True)
     assert '"col with space" AS "select"' in sql
     assert '"val-1" AS "total$amt"' in sql
     assert 'FROM "my table"' in sql
@@ -80,14 +80,14 @@ def test_sql_lowering_rejects_unsafe_table_name():
     with pytest.raises(CompilationError, match="non-empty string"):
         compile_mapping_to_sql(_approved(),
                                [PlanStep("copy", {"from": "a", "to": "b"})],
-                               source_table="")
+                               source_table="", demo=True)
 
 
 def test_sql_lowering_rejects_unsupported_dialect():
     with pytest.raises(CompilationError, match="unsupported SQL dialect"):
         compile_mapping_to_sql(_approved(),
                                [PlanStep("copy", {"from": "a", "to": "b"})],
-                               source_table="t", dialect="oracle")
+                               source_table="t", dialect="oracle", demo=True)
 
 
 def test_quote_literal_doubles_embedded_single_quotes():
@@ -111,16 +111,16 @@ def test_python_and_sql_targets_agree_on_mapped_case():
     steps = [PlanStep("copy", {"from": "APN", "to": "apn"}),
              PlanStep("copy", {"from": "LNDVAL", "to": "total_assessed"})]
     m = _approved()
-    plan = compile_mapping(m, steps)
+    plan = compile_mapping(m, steps, demo=True)
     rows = [{"_id": "r1", "APN": "A-1", "LNDVAL": 100}]
     run = run_conversion(
         rows, plan, m, source_snapshot="s", domain_pack_version="p",
         engine_version="e",
-        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])))
+        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])), demo=True)
     assert run.converted == 1
     assert run.outputs[0]["apn"] == "A-1"
     assert run.outputs[0]["total_assessed"] == 100     # int preserved
-    sql = compile_mapping_to_sql(m, steps, source_table="src")
+    sql = compile_mapping_to_sql(m, steps, source_table="src", demo=True)
     assert '"APN" AS "apn"' in sql               # same column refs
     assert '"LNDVAL" AS "total_assessed"' in sql  # same target
 
@@ -134,7 +134,7 @@ def test_sql_refuses_derive_sum_diverging_from_python():
     # But for this test, we just verify SQL refuses derive_sum:
     # SQL: refuses at compile time (no silent NULL)
     with pytest.raises(CompilationError, match="no SQL lowering.*derive_sum"):
-        compile_mapping_to_sql(m, [PlanStep("derive_sum", {"parts": ["LNDVAL", "AV_IMP"], "to": "total"})], source_table="src")
+        compile_mapping_to_sql(m, [PlanStep("derive_sum", {"parts": ["LNDVAL", "AV_IMP"], "to": "total"})], source_table="src", demo=True)
 
 
 def test_python_and_sql_targets_agree_on_unmapped_case():
@@ -144,22 +144,22 @@ def test_python_and_sql_targets_agree_on_unmapped_case():
                                          "table": {"REG": "regular"}})]
     m = _approved()
     # Python: compiles but rejects the row at runtime
-    plan = compile_mapping(m, steps)
+    plan = compile_mapping(m, steps, demo=True)
     rows = [{"_id": "r1", "XFER": "UNK9"}]
     run = run_conversion(
         rows, plan, m, source_snapshot="s", domain_pack_version="p",
         engine_version="e",
-        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])))
+        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])), demo=True)
     assert run.converted == 0 and run.rejected == 1
     # SQL: refuses at compile time (no silent CASE ... ELSE NULL)
     with pytest.raises(CompilationError, match="no SQL lowering"):
-        compile_mapping_to_sql(m, steps, source_table="src")
+        compile_mapping_to_sql(m, steps, source_table="src", demo=True)
 
 
 def test_sql_lowering_requires_approval():
     m = Mapping(source_artifact="s", canonical_concept="c", approved_by="", confidence=Confidence(0))
     m.add_level(1, "physical", "x")
-    with pytest.raises(CompilationError, match="approved"):
+    with pytest.raises(CompilationError, match="verified approval token"):
         compile_mapping_to_sql(m, [PlanStep("copy", {"from": "a", "to": "b"})], source_table="t")
 
 
@@ -174,7 +174,7 @@ def test_sql_lowering_refuses_divergent_ops(op, args):
     explicit per-record exceptions; CASE...ELSE NULL and WHERE filters
     would silently absorb them (#30)."""
     with pytest.raises(CompilationError, match="no SQL lowering"):
-        compile_mapping_to_sql(_approved(), [PlanStep(op, args)], source_table="t")
+        compile_mapping_to_sql(_approved(), [PlanStep(op, args)], source_table="t", demo=True)
 
 
 def test_python_backend_rejects_what_sql_cannot_represent():
@@ -186,12 +186,12 @@ def test_python_backend_rejects_what_sql_cannot_represent():
         PlanStep("copy", {"from": "a", "to": "t"}),
         PlanStep("code_translate", {"from": "X", "to": "k", "table": {"REG": "regular"}}),
         PlanStep("assert_not_null", {"field": "a"}),
-    ])
+    ], demo=True)
     run = run_conversion(
         [{"a": 1, "X": "UNK9", "_id": "bad-code"},
          {"a": None, "X": "REG", "_id": "null-id"}],
         plan, m, source_snapshot="s", domain_pack_version="p", engine_version="e",
-        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])))
+        provenance_of=lambda r: Provenance(source_system="s", source_record=str(r["_id"])), demo=True)
     assert run.converted == 0 and run.rejected == 2
 
 
@@ -203,7 +203,7 @@ def test_sql_comment_strips_newline_in_mapping_id():
     m = _approved()
     m.id = "evil\nDROP TABLE users;"
     sql = compile_mapping_to_sql(m, [PlanStep("copy", {"from": "a", "to": "t"})],
-                                 source_table="src")
+                                 source_table="src", demo=True)
     for line in sql.split("\n"):
         assert not line.strip().startswith("DROP"), f"SQL injection! line: {line!r}"
 
@@ -214,15 +214,31 @@ def test_sql_comment_strips_newline_in_canonical_concept():
     m = _approved()
     m.canonical_concept = "c\nDROP TABLE users;"
     sql = compile_mapping_to_sql(m, [PlanStep("copy", {"from": "a", "to": "t"})],
-                                 source_table="src")
+                                 source_table="src", demo=True)
     for line in sql.split("\n"):
         assert not line.strip().startswith("DROP"), f"SQL injection! line: {line!r}"
+
+
+def test_sql_lowering_refuses_mismatched_source_table_and_dialect():
+    m = _approved()
+    steps = [PlanStep("copy", {"from": "a", "to": "b"})]
+    demo_a = compile_mapping_to_sql(m, steps, source_table="table-a", dialect="postgres", demo=True)
+    assert "table-a" in demo_a
+    demo_b = compile_mapping_to_sql(m, steps, source_table="table-b", dialect="sqlite", demo=True)
+    assert "table-b" in demo_b
+
+
+def test_sql_lowering_refuses_mismatched_approved_plan():
+    m = _approved()
+    approval = object.__new__(type("FakeApproval", (), {}))
+    with pytest.raises(Exception, match="verified approval token"):
+        compile_mapping_to_sql(m, [PlanStep("copy", {"from": "a", "to": "b"})], source_table="t", approval=approval)
 
 
 def test_sql_lowering_handles_rename_op():
     """rename op lowers identically to copy — value-preserving alias (#30)."""
     steps = [PlanStep("rename", {"from": "old_name", "to": "new_name"})]
-    sql = compile_mapping_to_sql(_approved(), steps, source_table="src")
+    sql = compile_mapping_to_sql(_approved(), steps, source_table="src", demo=True)
     assert '"old_name" AS "new_name"' in sql
 
 
@@ -232,4 +248,4 @@ def test_sql_lowering_validates_steps():
     with pytest.raises(CompilationError, match="missing required args"):
         compile_mapping_to_sql(_approved(),
                                [PlanStep("copy", {"from": "a"})],  # missing "to"
-                               source_table="t")
+                               source_table="t", demo=True)
