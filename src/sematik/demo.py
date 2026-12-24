@@ -9,11 +9,11 @@ import json
 import pathlib
 
 from .compiler import PlanStep, compile_mapping
+from .cpasf_pack import CPASF_INVARIANTS
 from .discovery import hypotheses_for_column, profile_column
 from .mapping import Mapping
-from .model import (Assertion, Confidence, DerivationStatus, Provenance)
+from .model import Assertion, Confidence, DerivationStatus, Provenance
 from .reconcile import population_reconcile, semantic_reconcile
-from .cpasf_pack import CPASF_INVARIANTS
 from .runner import run_conversion
 
 FIXTURE = pathlib.Path(__file__).parent.parent.parent / "tests" / "fixtures" / "legacy_parcels.json"
@@ -60,10 +60,11 @@ def main() -> None:
         PlanStep("code_translate", {"from": "XFER", "to": "transfer_kind",
                                      "table": {"REG": "regular", "PT": "partial"}}),
     ]
-    plan = compile_mapping(mapping, steps)
+    plan = compile_mapping(mapping, steps, demo=True)
     run = run_conversion(rows, plan, mapping,
                          source_snapshot="demo-fixture-2026-10-05",
                          domain_pack_version="cpasf@0.1.0", engine_version="0.0.1",
+                         demo=True,
                          provenance_of=lambda r: Provenance(
                              source_system="LEGACYDB", source_table="PARCEL",
                              source_record=str(r.get("_id", r.get("APN", "?")))))
@@ -74,7 +75,7 @@ def main() -> None:
     recon = population_reconcile(rows, run.outputs, source_key="APN", target_key="apn")
     print(f"[5] Population reconciliation: missing_in_target={recon['missing_in_target']}, balanced={recon['balanced']}")
 
-    print(f"[4.5] Backward lineage of first converted row (emitted by the run itself):")
+    print("[4.5] Backward lineage of first converted row (emitted by the run itself):")
     a = run.assertions[0]
     print(f"      assertion concept={a.concept!r} value={a.value} source={a.provenance.ref()} history={a.transformation_history}")
 

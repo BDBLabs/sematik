@@ -149,8 +149,8 @@ def test_mapping_digest():
     assert r2.status_code == 200
     info = r2.json()
     assert info["complete"] is True
-    assert info["approved"] is True
-    assert info["approval_problems"] == []
+    assert info["structural_complete"] is True
+    assert info["structural_problems"] == []
 
 
 def test_compile_python_plan():
@@ -158,7 +158,7 @@ def test_compile_python_plan():
     steps = client.get("/api/v1/fixture/demo-steps").json()
     # Remove code_translate (refused at runtime for UNK9); test copy + derive_sum
     safe_steps = [s for s in steps if s["op"] in ("copy", "derive_sum")]
-    r = client.post("/api/v1/compile", json={"mapping": m, "steps": safe_steps})
+    r = client.post("/api/v1/demo/compile", json={"mapping": m, "steps": safe_steps})
     assert r.status_code == 200
     info = r.json()
     assert info["target_artifact"] == "total_assessed"
@@ -172,7 +172,7 @@ def test_compile_sql():
     steps = client.get("/api/v1/fixture/demo-steps").json()
     # Only copy steps allowed for SQL (derive_sum fails-closed per #30)
     copy_steps = [s for s in steps if s["op"] == "copy"]
-    r = client.post("/api/v1/compile-sql",
+    r = client.post("/api/v1/demo/compile-sql",
                     json={"mapping": m, "steps": copy_steps,
                           "source_table": "legacy_parcel"})
     assert r.status_code == 200
@@ -187,7 +187,7 @@ def test_compile_sql_refuses_derive_sum():
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
     derive_steps = [s for s in steps if s["op"] == "derive_sum"]
-    r = client.post("/api/v1/compile-sql",
+    r = client.post("/api/v1/demo/compile-sql",
                     json={"mapping": m, "steps": derive_steps,
                           "source_table": "legacy_parcel"})
     assert r.status_code == 400
@@ -200,7 +200,7 @@ def test_compile_sql_refuses_code_translate():
     ct_step = {"op": "code_translate",
                "args": {"from": "XFER", "to": "transfer_kind",
                         "table": {"REG": "regular", "PT": "partial"}}}
-    r = client.post("/api/v1/compile-sql",
+    r = client.post("/api/v1/demo/compile-sql",
                     json={"mapping": m, "steps": [ct_step], "source_table": "src"})
     assert r.status_code == 400
 
@@ -212,12 +212,12 @@ def test_compile_unapproved_mapping_rejected():
     r = client.post("/api/v1/compile",
                     json={"mapping": m, "steps": [{"op": "copy", "args": {"from": "a", "to": "b"}}]})
     assert r.status_code == 400
-    assert "approved" in r.json()["detail"].lower()
+    assert "approval_id" in r.json()["detail"].lower()
 
 
 def test_compile_sql_rejects_unknown_dialect():
     m = client.get("/api/v1/fixture/demo-mapping").json()
-    r = client.post("/api/v1/compile-sql",
+    r = client.post("/api/v1/demo/compile-sql",
                     json={"mapping": m, "steps": [{"op": "copy", "args": {"from": "a", "to": "b"}}],
                           "source_table": "t", "dialect": "oracle"})
     assert r.status_code == 400
@@ -227,7 +227,7 @@ def test_sql_comment_strips_newlines():
     """SQL injection via newline in mapping.id must be blocked (#30)."""
     m = client.get("/api/v1/fixture/demo-mapping").json()
     m["id"] = "evil\nDROP TABLE users;"  # override the default UUID id
-    r = client.post("/api/v1/compile-sql",
+    r = client.post("/api/v1/demo/compile-sql",
                     json={"mapping": m, "steps": [{"op": "copy", "args": {"from": "a", "to": "b"}}],
                           "source_table": "t"})
     assert r.status_code == 200
@@ -240,14 +240,27 @@ def test_sql_comment_strips_newlines():
 # Execution plane
 # ---------------------------------------------------------------------------
 
+def test_demo_execute_requires_synthetic_marker(rows):
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    r = client.post("/api/v1/demo/execute", json={
+        "mapping": m,
+        "steps": steps,
+        "rows": rows,
+    })
+    assert r.status_code == 400
+    assert "synthetic" in r.json()["detail"].lower()
+
+
 def test_execute_full_lifecycle(rows):
     """End-to-end: the demo mapping + steps should produce 3 converted,
     1 rejected (XFER=UNK9) — matching demo.py output."""
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    r = client.post("/api/v1/execute", json={
+    r = client.post("/api/v1/demo/execute", json={
         "mapping": m,
         "steps": steps,
+        "synthetic": True,
         "rows": rows,
     })
     assert r.status_code == 200
@@ -265,7 +278,7 @@ def test_execute_preserves_int_totals(rows):
     """derive_sum must preserve int types (issue #31), not coerce to float."""
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    r = client.post("/api/v1/execute", json={"mapping": m, "steps": steps, "rows": rows})
+    r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows})
     assert r.status_code == 200
     # total_assessed in first output should be 200000 (int), not 200000.0
     for out in r.json()["outputs"]:
@@ -281,9 +294,10 @@ def test_execute_golden_gate_blocks_failing_plan(rows):
     m = client.get("/api/v1/fixture/demo-mapping").json()
     bad_golden = [{"name": "g2", "input": {"a": 1, "_id": "1"},
                    "expected": {"t": 2}}]
-    r = client.post("/api/v1/execute", json={
+    r = client.post("/api/v1/demo/execute", json={
         "mapping": m,
         "steps": [{"op": "copy", "args": {"from": "APN", "to": "apn"}}],
+        "synthetic": True,
         "rows": rows[:1],
         "golden": bad_golden,
         "require_golden": True,
@@ -299,7 +313,7 @@ def test_execute_golden_gate_blocks_failing_plan(rows):
 def test_population_reconciliation(rows):
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    exec_r = client.post("/api/v1/execute", json={"mapping": m, "steps": steps, "rows": rows})
+    exec_r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows})
     outputs = exec_r.json()["outputs"]
     r = client.post("/api/v1/reconcile/population",
                     json={"rows": rows, "outputs": outputs,

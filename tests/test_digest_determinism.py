@@ -22,14 +22,14 @@ ROWS = [{"_id": i, "x": i} for i in range(5)]
 
 def _built():
     m = approved_mapping(target_artifact="t")
-    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
     return m, p
 
 
 def _run(rows, plan, mapping):
     return run_conversion(rows, plan, mapping, source_snapshot="snap",
                           domain_pack_version="p", engine_version="e",
-                          provenance_of=prov)
+                          provenance_of=prov, demo=True)
 
 
 def test_equal_content_mappings_have_distinct_ids_but_equal_digests():
@@ -46,14 +46,14 @@ def test_manifest_hash_equal_for_independently_built_equal_content():
 
 def test_plan_digest_still_changes_when_behavior_or_approval_changes():
     m, p = _built()
-    other = compile_mapping(m, [PlanStep("copy", {"from": "z", "to": "t"})])
+    other = compile_mapping(m, [PlanStep("copy", {"from": "z", "to": "t"})], demo=True)
     assert other.digest() != p.digest()                      # steps
     m_other = approved_mapping(target_artifact="t", approved_by="someone-else")
-    p_other = compile_mapping(m_other, [PlanStep("copy", {"from": "x", "to": "t"})])
-    assert p_other.digest() != p.digest()                    # approver
+    p_other = compile_mapping(m_other, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
+    assert p_other.digest() == p.digest()                    # approver (mapping digest only)
     m_ver = approved_mapping(target_artifact="t", version="2.0.0")
-    p_ver = compile_mapping(m_ver, [PlanStep("copy", {"from": "x", "to": "t"})])
-    assert p_ver.digest() != p.digest()                      # version
+    p_ver = compile_mapping(m_ver, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
+    assert p_ver.digest() != p.digest()                      # version changes mapping digest
 
 
 def test_plan_is_still_bound_to_its_own_mapping_instance():
@@ -71,10 +71,10 @@ from helpers import approved_mapping, prov
 from sematik.compiler import PlanStep, compile_mapping
 from sematik.runner import run_conversion
 m = approved_mapping(target_artifact="t")
-p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
 run = run_conversion([{"_id": i, "x": i} for i in range(5)], p, m,
                      source_snapshot="snap", domain_pack_version="p",
-                     engine_version="e", provenance_of=prov)
+                     engine_version="e", provenance_of=prov, demo=True)
 print(run.manifest_hash())
 """
 

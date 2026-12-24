@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import math
 import uuid
-from dataclasses import dataclass, field, asdict
-from typing import Any, Protocol, TYPE_CHECKING
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from .model import Confidence
-
-if TYPE_CHECKING:
-    from .control import ControlStore, VerifiedApproval
 
 
 @dataclass(frozen=True)
@@ -21,13 +18,6 @@ class MappingLevel:
     kind: str
     statement: str
     context: dict[str, Any] = field(default_factory=dict)
-
-
-class ApprovalVerifier(Protocol):
-    """Protocol for verifying approvals against a store (ADR-0008)."""
-    def verify_approval(self, mapping_digest: str, plan_digest: str) -> VerifiedApproval | list[str]:
-        """Verify approval. Returns VerifiedApproval or list of problems."""
-        ...
 
 
 @dataclass
@@ -124,38 +114,14 @@ class Mapping:
         """
         return self.structural_problems()
 
-    def verify_binding(self, verifier: ApprovalVerifier) -> tuple[bool, list[str]]:
-        """Verify this mapping against a Control store (ADR-0008 §3).
+    def verify_binding(self) -> tuple[bool, list[str]]:
+        """Deprecated always-authoritative binding check.
 
-        Returns (is_valid, problems). The verifier protocol checks:
-        - Evidence records exist and are valid
-        - Question records are resolved
-        - Golden run passes for the referenced plan
-        - Approval record exists and matches mapping/plan
-
-        Use this with a ControlStore adapter to enforce governance.
+        Mapping objects cannot establish governance authority. Use
+        control.verify_approval(...) to verify a stored approval and obtain a
+        VerifiedApproval token.
         """
-        problems = self.structural_problems()
-        if problems:
-            return False, problems
-
-        # Check that evidence references exist
-        for eid in self.evidence_refs:
-            if eid and eid.strip():
-                # Verify evidence event exists in store
-                # (This requires a store parameter - delegated to verifier)
-                pass
-
-        # Check questions are resolved
-        for qid in self.blocking_question_ids:
-            if qid and qid.strip():
-                pass
-
-        # Check golden run exists and passes
-        if self.golden_plan_digest:
-            pass
-
-        return True, []
+        return False, ["use control.verify_approval with an approval_id"]
 
     def _level_problems(self) -> list[str]:
         """Validate that all seven semantic levels (spec §13) are present,

@@ -19,13 +19,14 @@ from sematik.runner import run_conversion
 
 def _run(rows, plan, mapping, **kw):
     kw.setdefault("provenance_of", prov)
+    kw.setdefault("demo", True)
     return run_conversion(rows, plan, mapping, source_snapshot="snap",
                           domain_pack_version="p", engine_version="e", **kw)
 
 
 def _copy_plan(src="x", dst="t"):
     m = approved_mapping(target_artifact=dst)
-    return m, compile_mapping(m, [PlanStep("copy", {"from": src, "to": dst})])
+    return m, compile_mapping(m, [PlanStep("copy", {"from": src, "to": dst})], demo=True)
 
 
 # ---- #24: approval is complete, not an actor string -----------------------
@@ -34,7 +35,7 @@ def test_actor_string_alone_cannot_compile():
     m = Mapping(source_artifact="s", canonical_concept="c", target_artifact="t",
                 approved_by="anyone", confidence=Confidence(0.001))
     with pytest.raises(CompilationError, match="approved"):
-        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
 
 
 @pytest.mark.parametrize("field,value,fragment", [
@@ -49,22 +50,22 @@ def test_each_approval_element_is_required(field, value, fragment):
     m = approved_mapping(**{field: value})
     assert not m.approved()
     with pytest.raises(CompilationError, match=fragment):
-        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
 
 
 def test_incomplete_mapping_cannot_compile():
     m = approved_mapping()
     m.levels.pop()
     with pytest.raises(CompilationError, match="levels missing"):
-        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
 
 
 def test_unknown_op_and_missing_args_fail_at_compile_time():
     m = approved_mapping()
     with pytest.raises(CompilationError, match="unknown op"):
-        compile_mapping(m, [PlanStep("explode", {})])
+        compile_mapping(m, [PlanStep("explode", {})], demo=True)
     with pytest.raises(CompilationError, match="missing required args"):
-        compile_mapping(m, [PlanStep("copy", {"from": "x"})])
+        compile_mapping(m, [PlanStep("copy", {"from": "x"})], demo=True)
 
 
 def test_evidence_and_golden_fields_appear_in_digest():
@@ -84,7 +85,7 @@ def test_evidence_change_invalidates_plan_binding():
     (#24)."""
     from dataclasses import replace
     m = approved_mapping()
-    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
     assert p.bound_to(m)
     m_changed = replace(m, evidence_refs=["evidence:changed"])
     assert not p.bound_to(m_changed)
@@ -95,7 +96,7 @@ def test_golden_plan_digest_change_invalidates_plan_binding():
     requiring recompilation under the new tested plan (#24)."""
     from dataclasses import replace
     m = approved_mapping()
-    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
     m_changed = replace(m, golden_plan_digest="golden:updated")
     assert not p.bound_to(m_changed)
 
@@ -107,7 +108,7 @@ def test_run_refuses_when_evidence_changes_after_compilation():
     than executing under stale evidence (#24)."""
     from dataclasses import replace
     m = approved_mapping()
-    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
     # Still approved (has evidence + golden + 7 levels) but different digest
     m_changed = replace(m, evidence_refs=["evidence:changed"])
     assert m_changed.approved()
@@ -158,7 +159,7 @@ def test_mutation_to_empty_evidence_caught_by_approval():
 def test_plan_steps_are_immutable_and_isolated_from_caller():
     m = approved_mapping()
     args = {"from": "x", "to": "t"}
-    plan = compile_mapping(m, [PlanStep("copy", args)])
+    plan = compile_mapping(m, [PlanStep("copy", args)], demo=True)
     digest = plan.digest()
     args["from"] = "y"                      # caller mutates its own dict
     assert plan.digest() == digest
@@ -273,7 +274,7 @@ def test_zero_valued_conversion_keeps_zero_through_the_run():
 
 def test_run_rejects_record_when_output_lacks_declared_target():
     m = approved_mapping(target_artifact="total")
-    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "something_else"})])
+    p = compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "something_else"})], demo=True)
     run = _run([{"_id": 1, "x": 1}], p, m)
     assert run.converted == 0 and run.exceptions[0].phase == "lineage"
 
@@ -282,7 +283,7 @@ def test_run_rejects_record_when_output_lacks_declared_target():
 
 def _sum_plan():
     m = approved_mapping(target_artifact="s")
-    return m, compile_mapping(m, [PlanStep("derive_sum", {"parts": ["a", "b"], "to": "s"})])
+    return m, compile_mapping(m, [PlanStep("derive_sum", {"parts": ["a", "b"], "to": "s"})], demo=True)
 
 
 @pytest.mark.parametrize("bad", ["abc", "nan", float("inf"), float("nan"),
@@ -367,7 +368,7 @@ def test_derive_sum_empty_string_and_whitespace_rejected():
 def test_unhashable_code_value_rejected_and_batch_continues():
     m = approved_mapping(target_artifact="o")
     p = compile_mapping(m, [PlanStep("code_translate",
-                                     {"from": "c", "to": "o", "table": {"A": 1}})])
+                                     {"from": "c", "to": "o", "table": {"A": 1}})], demo=True)
     rows = [{"_id": 1, "c": "A"}, {"_id": 2, "c": ["bad"]}, {"_id": 3, "c": "A"}]
     run = _run(rows, p, m)
     assert (run.converted, run.rejected) == (2, 1)
@@ -415,6 +416,7 @@ def test_execution_rejection_retains_record_provenance():
             "code_translate",
             {"from": "c", "to": "o", "table": {"A": 1}},
         )],
+        demo=True,
     )
     run = _run([{"_id": "bad-2", "c": "UNKNOWN"}], p, m)
     assert run.converted == 0
@@ -445,7 +447,7 @@ def test_duplicate_or_out_of_range_semantic_levels_cannot_compile(
     m.add_level(level, kind, statement)
     assert not m.complete()
     with pytest.raises(CompilationError, match=error):
-        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})])
+        compile_mapping(m, [PlanStep("copy", {"from": "x", "to": "t"})], demo=True)
 
 
 def test_mapping_digest_is_full_sha256():

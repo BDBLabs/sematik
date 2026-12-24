@@ -134,14 +134,9 @@ def test_unhandled_exception_returns_correlated_generic_error():
         raise RuntimeError("SECRET_INTERNAL_DETAIL")
 
     path = "/api/v1/_test_boom"
-    from starlette.routing import Mount
-
     main.app.add_api_route(path, boom, methods=["GET"])
     added = main.app.router.routes.pop()
-    mount_index = next(
-        index for index, route in enumerate(main.app.router.routes) if isinstance(route, Mount)
-    )
-    main.app.router.routes.insert(mount_index, added)
+    main.app.router.routes.insert(0, added)
     try:
         with TestClient(main.app, raise_server_exceptions=False) as test_client:
             response = test_client.get(path)

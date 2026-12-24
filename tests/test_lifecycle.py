@@ -63,11 +63,11 @@ def test_lifecycle_end_to_end():
                                      "table": {"REG": "regular", "PT": "partial"}}),
         PlanStep("assert_not_null", {"field": "APN"}),
     ]
-    plan = compile_mapping(mapping, steps)
+    plan = compile_mapping(mapping, steps, demo=True)
     run = run_conversion(rows, plan, mapping,
                          source_snapshot="fixture-legacy-2026-10-05",
                          domain_pack_version="cpasf@0.1.0", engine_version="0.0.1",
-                         provenance_of=lambda r: Provenance(source_system="legacy-cama", source_table="PARCEL", source_record=str(r.get("_id", r.get("APN")))))
+                         provenance_of=lambda r: Provenance(source_system="legacy-cama", source_table="PARCEL", source_record=str(r.get("_id", r.get("APN")))), demo=True)
 
     # 3 known transfer kinds convert; UNK9 row is rejected, never coerced (§68).
     assert run.converted == 3 and run.rejected == 1
@@ -86,8 +86,8 @@ def test_lifecycle_end_to_end():
     assert recon["balanced"] is False
 
     # reproducibility: identical inputs + versions ⇒ identical manifest hash.
-    run2 = run_conversion(rows, compile_mapping(mapping, steps), mapping,
+    run2 = run_conversion(rows, compile_mapping(mapping, steps, demo=True), mapping,
                           source_snapshot="fixture-legacy-2026-10-05",
                           domain_pack_version="cpasf@0.1.0", engine_version="0.0.1",
-                          provenance_of=lambda r: Provenance(source_system="legacy-cama", source_table="PARCEL", source_record=str(r.get("_id", r.get("APN")))))
+                          provenance_of=lambda r: Provenance(source_system="legacy-cama", source_table="PARCEL", source_record=str(r.get("_id", r.get("APN")))), demo=True)
     assert run.manifest_hash() == run2.manifest_hash()
