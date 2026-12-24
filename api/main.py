@@ -10,9 +10,13 @@ Run locally:  uvicorn api.main:app --reload --port 8000
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import sys
+import tempfile
+import time
+import uuid
 from typing import Annotated, Any
 
 # Ensure src/ is on sys.path when running under Vercel's Python serverless
@@ -20,15 +24,19 @@ try:
     _src = pathlib.Path(__file__).resolve().parent.parent / "src"
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
-except Exception:  # pragma: no cover
-    pass
+except Exception:  # noqa: BLE001, S110 - sys.path setup is best-effort at import time
+    pass  # pragma: no cover
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from api.auth import authorize_resource, require_action
+from api.auth_routes import router as auth_router
+from api.documents import router as document_router
+from api.projects import router as project_router
 from sematik.access import Principal, ResourceScope
 from sematik.compiler import (
     CompilationError,
@@ -114,6 +122,8 @@ class HypothesisIn(BaseModel):
 class ExecutionPayload(BaseModel):
     mapping: MappingIn
     steps: list[StepIn]
+    approval_id: str | None = None
+    synthetic: bool = False
     rows: list[dict[str, Any]]
     source_snapshot: str = "api-run"
     domain_pack_version: str = "cpasf@0.1.0"
@@ -222,6 +232,54 @@ app = FastAPI(
     version="0.0.1",
 )
 
+_OPS_LOG = logging.getLogger("sematik.operational")
+_PRIVATE_PATHS = ("/api/v1/auth", "/api/v1/documents", "/api/v1/projects")
+
+
+def _log_event(event: str, **fields: Any) -> None:
+    """Emit one JSON line. Never include bodies, URLs, headers or credentials."""
+    record = {"event": event, **fields}
+    _OPS_LOG.info(json.dumps(record, ensure_ascii=True, separators=(",", ":"), default=str))
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    """Server-generated correlation ID, structured access log, cache controls."""
+    request_id = uuid.uuid4().hex
+    request.state.request_id = request_id
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    except Exception as exc:  # noqa: BLE001 - generic external error, no body/URL logged
+        _log_event("request_failed", request_id=request_id, method=request.method,
+                   status=500, error_type=type(exc).__name__)
+        return JSONResponse({"detail": "internal error", "request_id": request_id},
+                            status_code=500,
+                            headers={"Cache-Control": "no-store", "X-Request-ID": request_id})
+    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    principal = getattr(request.state, "principal", None)
+    _log_event("request", request_id=request_id, method=request.method,
+               route=getattr(request.scope.get("route"), "path", "<unmatched>"),
+               status=status, duration_ms=elapsed_ms,
+               actor=principal.actor_id if principal else "-",
+               tenant=principal.tenant_id if principal else "-")
+    response.headers["X-Request-ID"] = request_id
+    if request.url.path.startswith(_PRIVATE_PATHS):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex)
+    _log_event("unhandled_exception", request_id=request_id,
+               error_type=type(exc).__name__)
+    return JSONResponse({"detail": "internal error", "request_id": request_id},
+                        status_code=500,
+                        headers={"Cache-Control": "no-store", "X-Request-ID": request_id})
+
+
 # CORS is a browser policy, not authentication. Same-origin deployments need
 # no entry; local dev origins are explicit and deployment overrides must list
 # individual origins. No wildcard or credentialed cross-origin access.
@@ -233,14 +291,61 @@ _allowed_origins = tuple(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(_allowed_origins),
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
 )
 
 
 @app.get("/api/v1/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "sematik", "version": "0.0.1"}
+
+
+def _database_ready() -> bool:
+    """Read-only liveness probe for configured project storage."""
+    from sematik.project_store import ProjectStore
+    path = os.getenv("SEMATIK_PROJECT_SQLITE_PATH")
+    dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
+    if bool(path) == bool(dsn) or (path and os.getenv("VERCEL")):
+        return False
+    try:
+        store = ProjectStore(sqlite_path=pathlib.Path(path) if path else None, postgres_dsn=dsn)
+        with store.connection() as conn:
+            return store._execute(conn, "SELECT 1").fetchone() is not None
+    except Exception:  # noqa: BLE001 - readiness exposes no driver detail
+        return False
+
+
+def _object_storage_ready() -> bool:
+    """Configuration probe; private bucket contents are never exposed."""
+    # The document store selects its backend with SEMATIK_OBJECT_STORE.
+    backend = (os.getenv("SEMATIK_OBJECT_STORE") or "local").strip().lower()
+    if backend == "s3":
+        if not os.getenv("SEMATIK_S3_BUCKET"):
+            return False
+        try:
+            import boto3  # noqa: F401 - configuration check only; no network call
+        except Exception:  # noqa: BLE001 - missing optional dependency fails closed
+            return False
+        return True
+    if backend == "local":
+        path = pathlib.Path(
+            os.getenv("SEMATIK_OBJECT_DIR", tempfile.gettempdir() + "/sematik-private-objects")
+        )
+        parent = path if path.exists() else path.parent
+        return os.access(parent, os.W_OK)
+    return False
+
+
+@app.get("/api/v1/ready", dependencies=[Depends(require_action("tenant:read"))])
+def ready() -> JSONResponse:
+    dependencies = {"database": _database_ready(), "object_storage": _object_storage_ready()}
+    ok = all(dependencies.values())
+    return JSONResponse(
+        {"status": "ready" if ok else "unavailable", "dependencies": dependencies},
+        status_code=200 if ok else 503,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/v1/tenants/{tenant_id}/access")
@@ -306,20 +411,21 @@ def mapping_digest(m: MappingIn) -> dict[str, Any]:
     return {
         "digest": mapping.digest(),
         "complete": mapping.complete(),
-        "approved": mapping.approved(),
-        "approval_problems": mapping.approval_problems(),
+        "structural_complete": mapping.approved(),
+        "structural_problems": mapping.structural_problems(),
     }
 
 
-@app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
-def compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
-    """Compile an approved Mapping + steps into an executable TransformationPlan."""
+@app.post("/api/v1/demo/compile", dependencies=[Depends(require_action("conversion:plan"))])
+def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
+    """Synthetic, explicitly unverified compile-only demo route."""
     m = _to_mapping(mapping)
     try:
-        plan = compile_mapping(m, [_to_step(s) for s in steps])
+        plan = compile_mapping(m, [_to_step(s) for s in steps], demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
+        "approval": "demo-unverified",
         "plan_digest": plan.digest(),
         "target_artifact": plan.target_artifact,
         "mapping_digest": plan.mapping_digest,
@@ -327,8 +433,16 @@ def compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
     }
 
 
-@app.post("/api/v1/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
-def compile_sql(mapping: MappingIn, steps: list[StepIn],
+@app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
+def compile(mapping: MappingIn, steps: list[StepIn], approval_id: str | None = None) -> dict[str, Any]:
+    """Compile an approved Mapping + steps into an executable TransformationPlan."""
+    if not approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+
+
+@app.post("/api/v1/demo/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
+def demo_compile_sql(mapping: MappingIn, steps: list[StepIn],
                 source_table: str = Body(...),
                 dialect: str = Body("postgres")) -> dict[str, Any]:
     """Lower a plan to an equivalent SQL SELECT (spec §19, issue #30).
@@ -341,20 +455,72 @@ def compile_sql(mapping: MappingIn, steps: list[StepIn],
         sql = compile_mapping_to_sql(
             m, [_to_step(s) for s in steps], source_table=source_table,
             dialect=dialect,
+            demo=True,
         )
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"sql": sql}
+    return {"approval": "demo-unverified", "sql": sql}
+
+
+@app.post("/api/v1/compile-sql", dependencies=[Depends(require_action("conversion:plan"))])
+def compile_sql(mapping: MappingIn, steps: list[StepIn],
+                source_table: str = Body(...),
+                dialect: str = Body("postgres"),
+                approval_id: str | None = None) -> dict[str, Any]:
+    """Governed SQL lowering; control-store resolution is required."""
+    if not approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
 
 
 # ---------------------------------------------------------------------------
 # Execution plane — execute → reconcile → manifest
 # ---------------------------------------------------------------------------
 
+@app.post("/api/v1/demo/execute", dependencies=[Depends(require_action("conversion:execute"))])
+def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
+    """Synthetic, explicitly unverified demo execution route."""
+    if not payload.synthetic:
+        raise HTTPException(status_code=400, detail="synthetic=true is required for demo execution")
+    m = _to_mapping(payload.mapping)
+    steps = [_to_step(s) for s in payload.steps]
+    try:
+        plan = compile_mapping(m, steps, demo=True)
+        run = run_conversion(
+            payload.rows, plan, m,
+            source_snapshot=payload.source_snapshot,
+            domain_pack_version=payload.domain_pack_version,
+            engine_version="0.0.1",
+            provenance_of=lambda r: Provenance(
+                source_system="api", source_record=str(r.get("_id", "?"))),
+            demo=True,
+            golden=payload.golden,
+            require_golden=payload.require_golden,
+        )
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "approval": "demo-unverified",
+        "converted": run.converted,
+        "rejected": run.rejected,
+        "total": run.total_records,
+        "outputs": run.outputs,
+        "exceptions": [vars(e) for e in run.exceptions],
+        "assertions": [],
+        "manifest_hash": run.manifest_hash(),
+        "plan_digest": plan.digest(),
+    }
+
+
 @app.post("/api/v1/execute", dependencies=[Depends(require_action("conversion:execute"))])
 def execute(payload: ExecutionPayload) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
     m = _to_mapping(payload.mapping)
+    if not payload.approval_id:
+        raise HTTPException(status_code=400, detail="verified approval_id is required")
+    raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+
+    # Reached only when a configured Control store supplies VerifiedApproval.
     steps = [_to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps)
@@ -546,6 +712,18 @@ def fixture_demo_steps() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Frontend static mount (built React app, served from same container)
 # ---------------------------------------------------------------------------
+
+@app.middleware("http")
+async def project_cache_policy(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/api/v1/projects" or request.url.path.startswith("/api/v1/projects/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+app.include_router(project_router)
+app.include_router(auth_router)
+app.include_router(document_router)
 
 UI_STATIC = pathlib.Path(__file__).resolve().parent.parent / "ui" / "dist"
 if UI_STATIC.exists():

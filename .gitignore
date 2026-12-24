@@ -7,4 +7,5 @@ __pycache__/
 .vercel
 ui/node_modules/
 ui/dist/
+public/
 .vercelignore

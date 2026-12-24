@@ -4,8 +4,20 @@
 
 @layer base {
   body {
-    font-family: 'Inter', -apple-system, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     background: #0f172a;
     color: #e2e8f0;
   }
+}
+
+@layer components {
+  .work-card { @apply rounded-xl border border-slate-700 bg-slate-800/60 p-4 md:p-5; }
+  .work-input { @apply w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-400; }
+  .work-button { @apply rounded-md border border-slate-600 px-4 py-2 text-sm font-medium hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed; }
+  .work-primary { @apply rounded-md bg-teal-400 text-slate-950 px-4 py-2 text-sm font-semibold hover:bg-teal-300 disabled:opacity-40 disabled:cursor-not-allowed; }
+  .work-subnav { @apply flex flex-wrap gap-2 border-b border-slate-700 pb-3 mb-5; }
+  .work-nav { @apply px-3 py-3 text-left rounded font-semibold border-l-2 border-transparent text-slate-400 hover:text-slate-200 hover:border-slate-600; }
+  .work-nav-active { @apply border-teal-400 text-teal-300 bg-teal-950/40; }
+  .work-nav-sub { @apply px-3 py-2 text-left text-sm font-medium border-l-2 border-transparent rounded text-slate-400 hover:text-slate-200 hover:border-slate-600; }
+  .work-nav-sub-active { @apply border-blue-400 text-blue-300 bg-slate-800; }
 }

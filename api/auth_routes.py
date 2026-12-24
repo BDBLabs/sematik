@@ -1,0 +1,367 @@
+# AI-Model: Big Pickle (big-pickle)
+# AI-Provider: opencode
+# AI-Tool: OpenCode subagent
+# AI-Role: Author
+# Note: exact model version unavailable.
+
+"""OIDC login/callback/session/logout routes."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse, Response
+from pydantic import BaseModel
+
+from api.oidc import (
+    OIDCClient,
+    OIDCConfigError,
+    generate_nonce,
+    generate_pkce_verifier,
+    generate_state,
+    load_oidc_config,
+    pkce_challenge,
+)
+from sematik.access import Origin, Principal
+from sematik.auth_store import (
+    AuthStore,
+    configured_auth_store,
+    constant_time_equals,
+    hash_token,
+    random_token,
+)
+
+router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
+
+SESSION_COOKIE = "sematik_session"
+CSRF_COOKIE = "sematik_csrf"
+STATE_COOKIE = "sematik_oidc_state"
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+PENDING_TTL = timedelta(minutes=10)
+
+
+def get_auth_store() -> AuthStore | None:
+    return configured_auth_store()
+
+
+class SessionInfo(BaseModel):
+    actor_id: str
+    tenant_id: str
+    issuer: str
+    roles: list[str]
+    expires_at: str
+    authentication_method: str
+
+
+def _request_id(request: Request) -> str:
+    request_id = getattr(request.state, "request_id", None)
+    if request_id is None:
+        request_id = uuid.uuid4().hex
+        request.state.request_id = request_id
+    return request_id
+
+
+def _source_ip(request: Request) -> str:
+    # Direct peer address only; forwarded headers are caller-controlled.
+    return request.client.host if request.client else "unknown"
+
+
+def _is_local_env() -> bool:
+    return os.getenv("SEMATIK_ENV", "production").strip().lower() in {
+        "dev", "local", "development", "test",
+    }
+
+
+def _redirect_uri(request: Request) -> str:
+    configured = os.getenv("SEMATIK_OIDC_REDIRECT_URI", "").strip()
+    if configured:
+        return configured
+    # Host headers are caller-controlled; only local/development runs may
+    # derive a loopback callback from the request origin.
+    if not _is_local_env():
+        raise OIDCConfigError("oidc redirect uri missing")
+    base = str(request.base_url).rstrip("/")
+    return f"{base}/api/v1/auth/callback"
+
+
+def _secure_cookie() -> bool:
+    return os.getenv("SEMATIK_ENV", "production").strip().lower() not in {"dev", "local", "development", "test"}
+
+
+def _audit(
+    store: AuthStore,
+    *,
+    request: Request,
+    event_type: str,
+    outcome: str,
+    issuer: str | None = None,
+    subject: str | None = None,
+    tenant_id: str | None = None,
+    detail: str | None = None,
+) -> None:
+    try:
+        store.record_auth_event(
+            event_type=event_type,
+            issuer=issuer,
+            subject=subject,
+            tenant_id=tenant_id,
+            source=_source_ip(request),
+            outcome=outcome,
+            request_id=_request_id(request),
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001, S110 - audit failure must not leak identity
+        pass
+
+
+def _rate_limited(store: AuthStore, scope: str, key: str, request: Request) -> bool:
+    limit = 10
+    window = 300
+    try:
+        allowed = store.check_rate_limit(scope=scope, key=key, limit=limit, window_seconds=window)
+    except Exception:  # noqa: BLE001 - limiter failure denies with 503, never allows
+        raise HTTPException(503, "authentication unavailable") from None
+    if not allowed:
+        _audit(store, request=request, event_type="login_rate_limited", outcome="deny",
+               detail=scope)
+    return not allowed
+
+
+@router.get("/login")
+def login(
+    request: Request,
+    requested_tenant: str | None = Query(default=None, max_length=200),
+    store: Annotated[AuthStore | None, Depends(get_auth_store)] = None,
+):
+    if store is None:
+        raise HTTPException(503, "authentication unavailable")
+    try:
+        config = load_oidc_config()
+        redirect_uri = _redirect_uri(request)
+        client = OIDCClient(config)
+    except OIDCConfigError:
+        _audit(store, request=request, event_type="login", outcome="deny")
+        raise HTTPException(503, "authentication unavailable")
+    if _rate_limited(store, "source", _source_ip(request), request):
+        raise HTTPException(429, "too many requests")
+    state = generate_state()
+    nonce = generate_nonce()
+    verifier = generate_pkce_verifier()
+    now = datetime.now(UTC)
+    try:
+        store.save_oidc_state(
+            state=state,
+            nonce=nonce,
+            code_verifier=verifier,
+            requested_tenant=requested_tenant,
+            redirect_uri=redirect_uri,
+            expires_at=now + PENDING_TTL,
+        )
+    except Exception:  # noqa: BLE001
+        _audit(store, request=request, event_type="login", outcome="deny")
+        raise HTTPException(503, "authentication unavailable")
+    authorization_url = client.build_authorization_url(
+        redirect_uri=redirect_uri,
+        state=state,
+        nonce=nonce,
+        code_challenge=pkce_challenge(verifier),
+    )
+    # State hash + expiry + verifier live server-side; the cookie is a random
+    # opaque lookup key. Caller-supplied tenant is audit-only and never trusted.
+    state_cookie = random_token(32)
+    response = RedirectResponse(authorization_url, status_code=302)
+    response.set_cookie(
+        STATE_COOKIE,
+        state_cookie,
+        httponly=True,
+        secure=_secure_cookie(),
+        samesite="lax",
+        path="/api/v1/auth",
+        max_age=int(PENDING_TTL.total_seconds()),
+    )
+    _audit(store, request=request, event_type="login", outcome="allow")
+    return response
+
+
+def _subject_rate_limited(store: AuthStore, *, issuer: str, subject: str, request: Request) -> bool:
+    return _rate_limited(store, "subject", f"{issuer}\x00{subject}", request)
+
+
+@router.get("/callback")
+def callback(
+    request: Request,
+    code: str | None = Query(default=None, max_length=4096),
+    state: str | None = Query(default=None, max_length=512),
+    error: str | None = Query(default=None, max_length=200),
+    store: Annotated[AuthStore | None, Depends(get_auth_store)] = None,
+):
+    if store is None:
+        raise HTTPException(503, "authentication unavailable")
+    if error or not code or not state:
+        _audit(store, request=request, event_type="callback", outcome="deny")
+        raise HTTPException(401, "authentication failed")
+    if _rate_limited(store, "source", _source_ip(request), request):
+        raise HTTPException(429, "too many requests")
+    try:
+        config = load_oidc_config()
+        client = OIDCClient(config)
+    except OIDCConfigError:
+        _audit(store, request=request, event_type="callback", outcome="deny")
+        raise HTTPException(503, "authentication unavailable")
+    try:
+        oidc_state = store.consume_oidc_state(state=state)
+    except Exception:  # noqa: BLE001
+        oidc_state = None
+    if oidc_state is None:
+        _audit(store, request=request, event_type="callback", outcome="deny", detail="invalid_state")
+        raise HTTPException(401, "authentication failed")
+    try:
+        tokens = client.exchange_code(
+            code=code,
+            redirect_uri=oidc_state.redirect_uri,
+            code_verifier=oidc_state.code_verifier,
+        )
+        identity = client.verify_id_token(tokens["id_token"], nonce=oidc_state.nonce)
+    except Exception:  # noqa: BLE001 - never echo token/provider errors
+        _audit(store, request=request, event_type="callback", outcome="deny", detail="token_verification_failed")
+        raise HTTPException(401, "authentication failed")
+    if _subject_rate_limited(store, issuer=identity.issuer, subject=identity.subject, request=request):
+        raise HTTPException(429, "too many requests")
+    memberships = store.get_active_memberships(issuer=identity.issuer, subject=identity.subject)
+    if not memberships:
+        _audit(store, request=request, event_type="callback", outcome="deny", issuer=identity.issuer,
+               subject=identity.subject, detail="no_active_membership")
+        raise HTTPException(403, "access denied")
+    # Server-controlled mapping. Only durable memberships can choose tenant/roles;
+    # requested_tenant is recorded for audit only. A caller may request one of
+    # their assigned tenants, but never introduce a new one.
+    tenant_id = next(
+        (m["tenant_id"] for m in memberships
+         if oidc_state.requested_tenant and m["tenant_id"] == oidc_state.requested_tenant),
+        None,
+    ) or memberships[0]["tenant_id"]
+    roles = next(m["roles"] for m in memberships if m["tenant_id"] == tenant_id)
+    if not roles:
+        _audit(store, request=request, event_type="callback", outcome="deny", issuer=identity.issuer,
+               subject=identity.subject, tenant_id=tenant_id, detail="no_roles")
+        raise HTTPException(403, "access denied")
+    principal = Principal(
+        actor_id=identity.subject,
+        tenant_id=tenant_id,
+        roles=frozenset(roles),
+        issuer=identity.issuer,
+        authentication_method="oidc-authorization-code-pkce",
+        expires_at=datetime.now(UTC) + timedelta(seconds=_session_ttl()),
+        origin=Origin.EXTERNAL,
+    )
+    session_token = random_token(32)  # 256 bits
+    csrf_token = random_token(32)
+    try:
+        store.create_session(
+            session_token=session_token,
+            csrf_token=csrf_token,
+            principal=principal,
+            expires_at=principal.expires_at,
+        )
+    except Exception:  # noqa: BLE001
+        _audit(store, request=request, event_type="callback", outcome="deny",
+               issuer=identity.issuer, subject=identity.subject, tenant_id=tenant_id)
+        raise HTTPException(503, "authentication unavailable")
+    _audit(store, request=request, event_type="callback", outcome="allow", issuer=identity.issuer,
+           subject=identity.subject, tenant_id=tenant_id)
+    response = RedirectResponse("/", status_code=302)
+    _set_session_cookies(response, session_token, csrf_token, _session_ttl())
+    response.delete_cookie(STATE_COOKIE, path="/api/v1/auth")
+    return response
+
+
+def _session_ttl() -> int:
+    try:
+        ttl = int(os.getenv("SEMATIK_SESSION_MAX_AGE", "3600"))
+    except ValueError:
+        ttl = 3600
+    return min(max(ttl, 60), 86400)
+
+
+def _set_session_cookies(response: Response, session_token: str, csrf_token: str, max_age: int) -> None:
+    secure = _secure_cookie()
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_token,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+    response.set_cookie(
+        CSRF_COOKIE,
+        csrf_token,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+
+
+@router.get("/session")
+def session(
+    request: Request,
+    store: Annotated[AuthStore | None, Depends(get_auth_store)] = None,
+):
+    if store is None:
+        raise HTTPException(503, "authentication unavailable")
+    session_token = request.cookies.get(SESSION_COOKIE, "")
+    if not session_token:
+        raise HTTPException(401, "authentication required")
+    record = store.get_session(session_token=session_token)
+    if record is None:
+        raise HTTPException(401, "authentication required")
+    return SessionInfo(
+        actor_id=record.subject,
+        tenant_id=record.tenant_id,
+        issuer=record.issuer,
+        roles=sorted(record.roles),
+        expires_at=record.expires_at.isoformat(),
+        authentication_method="oidc-authorization-code-pkce",
+    )
+
+
+@router.post("/logout")
+def logout(
+    request: Request,
+    store: Annotated[AuthStore | None, Depends(get_auth_store)] = None,
+):
+    if store is None:
+        raise HTTPException(503, "authentication unavailable")
+    session_token = request.cookies.get(SESSION_COOKIE, "")
+    if session_token:
+        record = store.get_session(session_token=session_token)
+        csrf = request.headers.get("X-CSRF-Token", "")
+        if request.method in UNSAFE_METHODS and (
+            not record or not csrf or not constant_time_equals(hash_token(csrf), record.csrf_token_hash)
+        ):
+            _audit(store, request=request, event_type="logout", outcome="deny", detail="csrf_failed",
+                   tenant_id=record.tenant_id if record else None)
+            raise HTTPException(403, "access denied")
+        try:
+            store.revoke_session(
+                session_token=session_token,
+                tenant_id=record.tenant_id if record else None,
+            )
+        except Exception:  # noqa: BLE001, S110
+            pass
+        _audit(store, request=request, event_type="logout", outcome="allow",
+               issuer=record.issuer if record else None,
+               subject=record.subject if record else None,
+               tenant_id=record.tenant_id if record else None)
+    response = Response(status_code=204)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(CSRF_COOKIE, path="/")
+    response.delete_cookie(STATE_COOKIE, path="/api/v1/auth")
+    return response

@@ -12,3 +12,19 @@ supersede by adding a new one.
 - ADR-0007: Shadow portable CI (Dagger + Woodpecker) [Accepted by owner directive 2026-11-27]
 - ADR-0008: Control store and approval records [Accepted by owner directive 2026-11-27]
 - ADR-0009: Institutional understanding foundation [Accepted by owner directive 2026-11-27; owner product direction recorded separately]
+
+- ADR-0011: Corpus local review workbench [Proposed; independent review required]
+
+- ADR-0012: Local document discovery and requirements candidate search [Proposed]
+
+- ADR-0013: Explicit local document project snapshots [Proposed]
+
+- ADR-0014: Owner-scoped server project snapshots [Proposed]
+
+- ADR-0015: Restricted preview project access [Proposed; preview-only, never a production identity system]
+- ADR-0016: Production OIDC identity and server-controlled authorization [Proposed]
+- ADR-0017: Vercel static frontend plus FastAPI function topology [Proposed; verified on isolated preview]
+- ADR-0018: Private document and evidence storage [Proposed; bucket credential dependent]
+- ADR-0019: Controlled PostgreSQL migrations and tenant isolation [Proposed]
+- ADR-0020: Version-pinned AH Corpus integration contract [Proposed]
+- ADR-0021: Authorized verification of protected previews [Accepted]

@@ -108,7 +108,7 @@ def test_record_level_outlier_detection():
 
 def test_golden_records_pass_and_fail():
     mapping = approved_mapping()
-    plan = compile_mapping(mapping, [PlanStep("copy", {"from": "a", "to": "t"})])
+    plan = compile_mapping(mapping, [PlanStep("copy", {"from": "a", "to": "t"})], demo=True)
     golden = [{"name": "g1", "input": {"a": 1, "_id": "1"}, "expected": {"t": 1}}]
     assert run_golden_records(plan, golden)["ok"]
     bad = [{"name": "g2", "input": {"a": 1, "_id": "1"}, "expected": {"t": 2}}]
