@@ -40,6 +40,7 @@ router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
 SESSION_COOKIE = "sematik_session"
 CSRF_COOKIE = "sematik_csrf"
 STATE_COOKIE = "sematik_oidc_state"
+STATE_COOKIE_PATH = "/api/v1/auth"
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 PENDING_TTL = timedelta(minutes=10)
 
@@ -151,6 +152,16 @@ def login(
     state = generate_state()
     nonce = generate_nonce()
     verifier = generate_pkce_verifier()
+    try:
+        authorization_url = client.build_authorization_url(
+            redirect_uri=redirect_uri,
+            state=state,
+            nonce=nonce,
+            code_challenge=pkce_challenge(verifier),
+        )
+    except Exception:  # noqa: BLE001 - discovery/config failures fail closed
+        _audit(store, request=request, event_type="login", outcome="deny")
+        raise HTTPException(503, "authentication unavailable")
     now = datetime.now(UTC)
     try:
         store.save_oidc_state(
@@ -164,23 +175,17 @@ def login(
     except Exception:  # noqa: BLE001
         _audit(store, request=request, event_type="login", outcome="deny")
         raise HTTPException(503, "authentication unavailable")
-    authorization_url = client.build_authorization_url(
-        redirect_uri=redirect_uri,
-        state=state,
-        nonce=nonce,
-        code_challenge=pkce_challenge(verifier),
-    )
-    # State hash + expiry + verifier live server-side; the cookie is a random
-    # opaque lookup key. Caller-supplied tenant is audit-only and never trusted.
-    state_cookie = random_token(32)
+    # State hash + expiry + verifier live server-side. The state value is also
+    # the double-submit browser binding cookie; callback requires an exact
+    # constant-time match before consuming the server-side state.
     response = RedirectResponse(authorization_url, status_code=302)
     response.set_cookie(
         STATE_COOKIE,
-        state_cookie,
+        state,
         httponly=True,
         secure=_secure_cookie(),
         samesite="lax",
-        path="/api/v1/auth",
+        path=STATE_COOKIE_PATH,
         max_age=int(PENDING_TTL.total_seconds()),
     )
     _audit(store, request=request, event_type="login", outcome="allow")
@@ -212,6 +217,11 @@ def callback(
     except OIDCConfigError:
         _audit(store, request=request, event_type="callback", outcome="deny")
         raise HTTPException(503, "authentication unavailable")
+    state_cookie = request.cookies.get(STATE_COOKIE, "")
+    if not state_cookie or not constant_time_equals(state_cookie, state):
+        _audit(store, request=request, event_type="callback", outcome="deny",
+               detail="state_cookie_mismatch")
+        raise HTTPException(401, "authentication failed")
     try:
         oidc_state = store.consume_oidc_state(state=state)
     except Exception:  # noqa: BLE001
@@ -237,25 +247,34 @@ def callback(
                subject=identity.subject, detail="no_active_membership")
         raise HTTPException(403, "access denied")
     # Server-controlled mapping. Only durable memberships can choose tenant/roles;
-    # requested_tenant is recorded for audit only. A caller may request one of
-    # their assigned tenants, but never introduce a new one.
-    tenant_id = next(
-        (m["tenant_id"] for m in memberships
-         if oidc_state.requested_tenant and m["tenant_id"] == oidc_state.requested_tenant),
-        None,
-    ) or memberships[0]["tenant_id"]
-    roles = next(m["roles"] for m in memberships if m["tenant_id"] == tenant_id)
+    # requested_tenant is a lookup hint that must match one of the caller's
+    # active memberships, otherwise login fails closed.
+    if oidc_state.requested_tenant:
+        membership = next(
+            (m for m in memberships if m["tenant_id"] == oidc_state.requested_tenant),
+            None,
+        )
+        if membership is None:
+            _audit(store, request=request, event_type="callback", outcome="deny",
+                   issuer=identity.issuer, subject=identity.subject,
+                   detail="requested_tenant_not_member")
+            raise HTTPException(403, "access denied")
+    else:
+        membership = memberships[0]
+    tenant_id = membership["tenant_id"]
+    roles = membership["roles"]
     if not roles:
         _audit(store, request=request, event_type="callback", outcome="deny", issuer=identity.issuer,
                subject=identity.subject, tenant_id=tenant_id, detail="no_roles")
         raise HTTPException(403, "access denied")
+    session_ttl = _session_ttl()
     principal = Principal(
         actor_id=identity.subject,
         tenant_id=tenant_id,
         roles=frozenset(roles),
         issuer=identity.issuer,
         authentication_method="oidc-authorization-code-pkce",
-        expires_at=datetime.now(UTC) + timedelta(seconds=_session_ttl()),
+        expires_at=datetime.now(UTC) + timedelta(seconds=session_ttl),
         origin=Origin.EXTERNAL,
     )
     session_token = random_token(32)  # 256 bits
@@ -274,8 +293,8 @@ def callback(
     _audit(store, request=request, event_type="callback", outcome="allow", issuer=identity.issuer,
            subject=identity.subject, tenant_id=tenant_id)
     response = RedirectResponse("/", status_code=302)
-    _set_session_cookies(response, session_token, csrf_token, _session_ttl())
-    response.delete_cookie(STATE_COOKIE, path="/api/v1/auth")
+    _set_session_cookies(response, session_token, csrf_token, session_ttl)
+    response.delete_cookie(STATE_COOKIE, path=STATE_COOKIE_PATH)
     return response
 
 
@@ -319,7 +338,10 @@ def session(
     session_token = request.cookies.get(SESSION_COOKIE, "")
     if not session_token:
         raise HTTPException(401, "authentication required")
-    record = store.get_session(session_token=session_token)
+    try:
+        record = store.get_session(session_token=session_token)
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(503, "authentication unavailable") from None
     if record is None:
         raise HTTPException(401, "authentication required")
     return SessionInfo(
@@ -341,7 +363,12 @@ def logout(
         raise HTTPException(503, "authentication unavailable")
     session_token = request.cookies.get(SESSION_COOKIE, "")
     if session_token:
-        record = store.get_session(session_token=session_token)
+        try:
+            record = store.get_session(session_token=session_token)
+        except Exception:  # noqa: BLE001 - storage failures fail closed
+            _audit(store, request=request, event_type="logout", outcome="deny",
+                   detail="logout_lookup_failed")
+            raise HTTPException(503, "authentication unavailable") from None
         csrf = request.headers.get("X-CSRF-Token", "")
         if request.method in UNSAFE_METHODS and (
             not record or not csrf or not constant_time_equals(hash_token(csrf), record.csrf_token_hash)
@@ -354,8 +381,10 @@ def logout(
                 session_token=session_token,
                 tenant_id=record.tenant_id if record else None,
             )
-        except Exception:  # noqa: BLE001, S110
-            pass
+        except Exception:  # noqa: BLE001 - do not claim logout without server revocation
+            _audit(store, request=request, event_type="logout", outcome="deny",
+                   detail="logout_revoke_failed", tenant_id=record.tenant_id if record else None)
+            raise HTTPException(503, "authentication unavailable") from None
         _audit(store, request=request, event_type="logout", outcome="allow",
                issuer=record.issuer if record else None,
                subject=record.subject if record else None,
@@ -363,5 +392,5 @@ def logout(
     response = Response(status_code=204)
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(CSRF_COOKIE, path="/")
-    response.delete_cookie(STATE_COOKIE, path="/api/v1/auth")
+    response.delete_cookie(STATE_COOKIE, path=STATE_COOKIE_PATH)
     return response

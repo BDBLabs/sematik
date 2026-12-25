@@ -22,8 +22,8 @@ from fastapi.testclient import TestClient
 
 from api import auth as auth_module
 from api.auth import get_identity_provider, require_action
-from api.auth_routes import CSRF_COOKIE, get_auth_store, router
-from api.oidc import OIDCClient
+from api.auth_routes import CSRF_COOKIE, STATE_COOKIE, get_auth_store, router
+from api.oidc import OIDCClient, OIDCConfigError, load_oidc_config
 from sematik.access import Origin, Principal
 from sematik.auth_store import AuthStore, hash_token
 
@@ -48,6 +48,8 @@ class SyntheticProvider:
         self.bad_audience = False
         self.bad_issuer = False
         self.token_override: str | None = None
+        self.audience_override: list[str] | None = None
+        self.azp_override: str | None = None
 
     @staticmethod
     def _b64(value: int) -> str:
@@ -93,7 +95,8 @@ class SyntheticProvider:
         now = datetime.now(UTC)
         claims = {
             "iss": "https://evil.example" if self.bad_issuer else ISSUER,
-            "aud": "wrong-audience" if self.bad_audience else AUDIENCE,
+            "aud": (self.audience_override if self.audience_override is not None
+                    else ("wrong-audience" if self.bad_audience else AUDIENCE)),
             "sub": subject,
             "exp": now + timedelta(minutes=5),
             "iat": now,
@@ -104,6 +107,8 @@ class SyntheticProvider:
             "tenant_id": "tenant-evil",
             "roles": ["project_owner"],
         }
+        if self.azp_override is not None:
+            claims["azp"] = self.azp_override
         return jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": "synthetic-key"})
 
 
@@ -302,12 +307,59 @@ def test_revoked_and_expired_session_denied(client, provider, store):
 
 def test_cross_tenant_membership_denial(client, provider, store):
     _, response = complete_login(client, provider, store, requested_tenant="tenant-b")
-    assert response.status_code in (302, 403)
+    assert response.status_code == 302
     session = client.get("/api/v1/auth/session")
-    if response.status_code == 302:
-        assert session.json()["tenant_id"] == "tenant-b"
-    else:
-        assert session.status_code == 401
+    assert session.status_code == 200
+    assert session.json()["tenant_id"] == "tenant-b"
+
+    client.cookies.clear()
+    query, _ = start_login(client, requested_tenant="tenant-evil")
+    denied = do_callback(client, provider, store, query)
+    assert denied.status_code == 403
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+
+def test_callback_requires_browser_bound_state_cookie(client, provider, store):
+    query, cookies = start_login(client)
+    state = query["state"][0]
+    assert cookies[STATE_COOKIE] == state
+    code = provider.issue_code(query["nonce"][0], verifier_for(store, state))
+
+    # A callback presented without the initiating browser's cookie must fail
+    # closed and must not consume the server-side state.
+    client.cookies.clear()
+    denied = client.get(
+        "/api/v1/auth/callback",
+        params={"code": code, "state": state},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 401
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+    # A mismatched cookie is also denied.
+    client.cookies.set(STATE_COOKIE, "wrong-state-cookie", path="/api/v1/auth")
+    denied_wrong = client.get(
+        "/api/v1/auth/callback",
+        params={"code": code, "state": state},
+        follow_redirects=False,
+    )
+    assert denied_wrong.status_code == 401
+
+    # Restoring the original binding allows the still-unconsumed state to
+    # complete once, proving the failed attempts did not burn it.
+    client.cookies.set(STATE_COOKIE, cookies[STATE_COOKIE], path="/api/v1/auth")
+    allowed = client.get(
+        "/api/v1/auth/callback",
+        params={"code": code, "state": state},
+        follow_redirects=False,
+    )
+    assert allowed.status_code == 302
+    assert client.get("/api/v1/auth/session").status_code == 200
+    state_cookie_headers = [
+        header for header in allowed.headers.get_list("set-cookie")
+        if header.startswith(f"{STATE_COOKIE}=")
+    ]
+    assert state_cookie_headers and "Max-Age=0" in state_cookie_headers[0]
 
 
 def test_missing_config_fails_closed(client, monkeypatch):
@@ -364,6 +416,112 @@ def test_production_requires_explicit_redirect_uri(client, monkeypatch):
     monkeypatch.delenv("SEMATIK_OIDC_REDIRECT_URI", raising=False)
     response = client.get("/api/v1/auth/login", follow_redirects=False)
     assert response.status_code == 503
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://localhost.evil.example/callback",
+    "https://user:pass@idp.example/callback",
+    "https://idp.example/callback#fragment",
+])
+def test_redirect_uri_validation_rejects_spoofed_loopback_and_userinfo(
+    client, monkeypatch, bad_url
+):
+    monkeypatch.setenv("SEMATIK_ENV", "production")
+    monkeypatch.setenv("SEMATIK_OIDC_REDIRECT_URI", bad_url)
+    response = client.get("/api/v1/auth/login", follow_redirects=False)
+    assert response.status_code == 503
+    assert "location" not in response.headers
+
+
+def test_explicit_https_and_loopback_redirect_uris_are_accepted(client, monkeypatch):
+    monkeypatch.setenv("SEMATIK_ENV", "production")
+    for good_url in (
+        "https://app.example/api/v1/auth/callback",
+        "http://localhost:8000/api/v1/auth/callback",
+        "http://127.0.0.1:8000/api/v1/auth/callback",
+    ):
+        monkeypatch.setenv("SEMATIK_OIDC_REDIRECT_URI", good_url)
+        response = client.get("/api/v1/auth/login", follow_redirects=False)
+        assert response.status_code == 302
+        assert response.headers["location"].startswith(f"{ISSUER}/authorize?")
+
+
+@pytest.mark.parametrize("bad_issuer", [
+    "http://idp.example",
+    "https://",
+    "https://idp.example/path?query=1",
+    "https://user:pass@idp.example",
+])
+def test_issuer_config_validation_rejects_non_https_or_ambiguous_urls(monkeypatch, bad_issuer):
+    oidc_env(monkeypatch)
+    monkeypatch.setenv("SEMATIK_OIDC_ISSUER", bad_issuer)
+    with pytest.raises(OIDCConfigError):
+        load_oidc_config()
+
+
+@pytest.mark.parametrize("mode", ["missing_azp", "wrong_azp"])
+def test_multiple_audience_requires_matching_azp(client, provider, store, mode):
+    provider.audience_override = [AUDIENCE, "another-audience"]
+    if mode == "wrong_azp":
+        provider.azp_override = "different-client"
+    query, _ = start_login(client)
+    response = do_callback(client, provider, store, query)
+    assert response.status_code == 401
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+
+def test_multiple_audience_with_matching_azp_is_accepted(client, provider, store):
+    provider.audience_override = [AUDIENCE, "another-audience"]
+    provider.azp_override = CLIENT_ID
+    _, response = complete_login(client, provider, store)
+    assert response.status_code == 302
+    assert client.get("/api/v1/auth/session").status_code == 200
+
+
+def test_login_metadata_failure_fails_closed_without_state(client, store, monkeypatch):
+    def fail_metadata(self):
+        raise RuntimeError("identity provider unavailable")
+
+    monkeypatch.setattr(OIDCClient, "metadata", fail_metadata)
+    response = client.get("/api/v1/auth/login", follow_redirects=False)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+    assert "location" not in response.headers
+    with store.connection() as conn:
+        count = conn.execute("SELECT COUNT(*) AS count FROM sematik_oidc_states_v1").fetchone()["count"]
+    assert count == 0
+
+
+def test_logout_revocation_failure_fails_closed(client, provider, store, monkeypatch):
+    _, response = complete_login(client, provider, store)
+    assert response.status_code == 302
+    csrf = client.cookies.get(CSRF_COOKIE)
+
+    def broken(**_kwargs):
+        raise RuntimeError("session store down")
+
+    monkeypatch.setattr(store, "revoke_session", broken)
+    logout = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
+    assert logout.status_code == 503
+    assert logout.json() == {"detail": "authentication unavailable"}
+    assert client.get("/api/v1/auth/session").status_code == 200
+
+
+def test_session_and_logout_lookup_failure_fail_closed(client, provider, store, monkeypatch):
+    _, response = complete_login(client, provider, store)
+    assert response.status_code == 302
+    csrf = client.cookies.get(CSRF_COOKIE)
+
+    def broken(**_kwargs):
+        raise RuntimeError("session store down")
+
+    monkeypatch.setattr(store, "get_session", broken)
+    session = client.get("/api/v1/auth/session")
+    assert session.status_code == 503
+    assert session.json() == {"detail": "authentication unavailable"}
+    logout = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
+    assert logout.status_code == 503
+    assert logout.json() == {"detail": "authentication unavailable"}
 
 
 def test_missing_kid_is_denied(client, provider, store):

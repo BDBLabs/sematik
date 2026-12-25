@@ -18,7 +18,7 @@ import hashlib
 import os
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -27,6 +27,7 @@ from jwt import PyJWKSet
 from sematik.auth_store import random_token
 
 ALLOWED_ALGS = {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class OIDCConfigError(ValueError):
@@ -77,21 +78,56 @@ def _required_env(name: str) -> str:
     return value
 
 
+def _split_http_url(value: str):
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    return parsed
+
+
+def _valid_issuer_url(value: str) -> bool:
+    parsed = _split_http_url(value)
+    return (
+        parsed is not None
+        and parsed.scheme == "https"
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _valid_endpoint_url(value: str) -> bool:
+    parsed = _split_http_url(value)
+    if parsed is None or parsed.fragment:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS
+
+
+def _valid_redirect_uri(value: str) -> bool:
+    return _valid_endpoint_url(value)
+
+
 def load_oidc_config() -> OIDCConfig:
     issuer = _required_env("SEMATIK_OIDC_ISSUER")
-    if not issuer.startswith("https://"):
+    if not _valid_issuer_url(issuer):
         raise OIDCConfigError("oidc config invalid")
     client_id = _required_env("SEMATIK_OIDC_CLIENT_ID")
     audience = _required_env("SEMATIK_OIDC_AUDIENCE")
     scopes = os.getenv("SEMATIK_OIDC_SCOPES", "openid profile email").strip() or "openid profile email"
     discovery = os.getenv("SEMATIK_OIDC_DISCOVERY", "true").strip().lower() not in {"0", "false", "no"}
     redirect_uri = os.getenv("SEMATIK_OIDC_REDIRECT_URI", "").strip() or None
-    if redirect_uri and not redirect_uri.startswith("https://") and not redirect_uri.startswith("http://localhost"):
-        # allow loopback http for local dev; production should use https.
+    if redirect_uri and not _valid_redirect_uri(redirect_uri):
         raise OIDCConfigError("oidc config invalid")
     authorization_endpoint = os.getenv("SEMATIK_OIDC_AUTHORIZATION_URL", "").strip() or None
     token_endpoint = os.getenv("SEMATIK_OIDC_TOKEN_URL", "").strip() or None
     jwks_uri = os.getenv("SEMATIK_OIDC_JWKS_URL", "").strip() or None
+    for endpoint in (authorization_endpoint, token_endpoint, jwks_uri):
+        if endpoint and not _valid_endpoint_url(endpoint):
+            raise OIDCConfigError("oidc config invalid")
     if not discovery and not (authorization_endpoint and token_endpoint and jwks_uri):
         raise OIDCConfigError("oidc config missing")
     return OIDCConfig(
@@ -142,12 +178,12 @@ class OIDCClient:
             )
         if metadata.issuer != self.config.issuer:
             raise OIDCConfigError("oidc metadata invalid")
-        for name, value in (
-            ("authorization_endpoint", metadata.authorization_endpoint),
-            ("token_endpoint", metadata.token_endpoint),
-            ("jwks_uri", metadata.jwks_uri),
+        for value in (
+            metadata.authorization_endpoint,
+            metadata.token_endpoint,
+            metadata.jwks_uri,
         ):
-            if not value.startswith("https://") and not value.startswith("http://localhost"):
+            if not _valid_endpoint_url(value):
                 raise OIDCConfigError("oidc metadata invalid")
         self._metadata = metadata
         return metadata
@@ -233,6 +269,12 @@ class OIDCClient:
         subject = claims.get("sub")
         if not isinstance(subject, str) or not subject:
             raise ValueError("id_token subject missing")
+        aud = claims.get("aud")
+        azp = claims.get("azp")
+        if isinstance(aud, list) and len(aud) > 1 and azp != self.config.client_id:
+            raise ValueError("id_token azp mismatch")
+        if azp is not None and azp != self.config.client_id:
+            raise ValueError("id_token azp mismatch")
         token_nonce = claims.get("nonce")
         if token_nonce != nonce:
             raise ValueError("id_token nonce mismatch")

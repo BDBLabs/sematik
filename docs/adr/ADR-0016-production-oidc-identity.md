@@ -23,3 +23,7 @@ PR #70 (merged to `main`) established a fail-closed `IdentityProvider` boundary,
 - Tenant isolation also requires database RLS (ADR-0019) and must be tested with actual database operations.
 
 AI-Model: Big Pickle (big-pickle) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Drafted
+
+Implementation note (2026-12-25, P0.2 hardening): login binds the OIDC `state` to an `HttpOnly` double-submit cookie scoped to `/api/v1/auth`; callback requires a constant-time cookie/query match before atomically consuming server-side state via the conditional `UPDATE` row count. State creation is done only after authorization-URL/discovery succeeds, and startup metadata failures return generic 503. Redirect/endpoint/issuer validation uses parsed URLs (HTTPS, or HTTP only for exact loopback hosts), rejecting userinfo, fragments, issuer query strings and hostname-prefix spoofs. ID tokens with multiple audiences require matching `azp`. Requested tenants must be active memberships; unknown tenants fail 403 instead of silently falling back. Logout and session lookup storage failures fail closed with 503 rather than claiming revocation; active-membership ordering is deterministic. These controls do not remove the owner dependency on OIDC enrollment (R-01).
+
+AI-Model: DeepSeek V4.1 Flash 1214 Free (deepseek-v4.1-flash-free) | AI-Provider: opencode | AI-Tool: OpenCode | AI-Role: Author
