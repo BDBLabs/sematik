@@ -43,13 +43,17 @@ ROLE_ACTIONS: dict[str, frozenset[str]] = {
     "analyst": frozenset({
         "discovery:analyze", "conversion:plan", "conversion:reconcile",
         "corpus:read", "document:read", "analysis:read", "analysis:run",
+        "control:read", "control:evidence", "control:golden",
     }),
-    "conversion_operator": frozenset({"conversion:execute"}),
+    "conversion_operator": frozenset({"conversion:execute", "control:read"}),
     "tenant_reader": frozenset({
         "tenant:read", "corpus:read", "document:read", "analysis:read",
+        "control:read",
     }),
     "reviewer": frozenset({
         "corpus:read", "document:read", "analysis:read", "analysis:review",
+        "control:read", "control:question:resolve", "control:approve",
+        "control:revoke",
     }),
     "document_owner": frozenset({
         "document:manage", "document:read", "analysis:run", "analysis:read",
