@@ -308,7 +308,8 @@ def test_control_revocation_blocks_verification(control_pg):
         store, control_pg,
         ControlEvent(
             EventKind.GOLDEN_RUN_RECORDED, f"plan:{plan_digest}", "actor-x",
-            {"plan_digest": plan_digest, "result": "PASS"},
+            {"mapping_digest": mapping_digest, "plan_digest": plan_digest,
+             "golden_set_digest": "golden-set-x", "checked": 1, "result": "PASS"},
         ),
     )
     question_id = _append(
@@ -344,3 +345,20 @@ def test_control_revocation_blocks_verification(control_pg):
     )
     assert revoked_token is None
     assert any("revoked" in problem for problem in revoked_problems)
+
+
+def test_scoped_control_store_requires_full_context_and_binds_actor():
+    store = PostgresControlStore(postgres_dsn="postgresql://unused")
+    with pytest.raises(ValueError, match="tenant_id, issuer, and actor_id"):
+        store.scoped(tenant_id="tenant-a", issuer="", actor_id="actor-a")
+    with pytest.raises(ValueError, match="tenant_id, issuer, and actor_id"):
+        store.scoped(tenant_id="", issuer="issuer-a", actor_id="actor-a")
+
+    scoped = store.scoped(
+        tenant_id="tenant-a", issuer="issuer-a", actor_id="actor-a"
+    )
+    event = ControlEvent(
+        EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "actor-b", {"stance": "SUPPORTS"}
+    )
+    with pytest.raises(ValueError, match="does not match authenticated actor"):
+        scoped.append(event)

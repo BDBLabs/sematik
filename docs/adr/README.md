@@ -28,3 +28,5 @@ supersede by adding a new one.
 - ADR-0019: Controlled PostgreSQL migrations and tenant isolation [Proposed]
 - ADR-0020: Version-pinned AH Corpus integration contract [Proposed]
 - ADR-0021: Authorized verification of protected previews [Accepted]
+- ADR-0022: Verified approval issuance, SQL binding, and demo boundary [Accepted]
+- ADR-0023: Control API and governed approval lifecycle [Proposed — implementation note]

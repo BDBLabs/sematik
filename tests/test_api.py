@@ -194,17 +194,17 @@ def test_governed_routes_fail_closed_when_store_unreachable(monkeypatch):
     copy_steps = [step for step in steps if step["op"] == "copy"]
     approval_id = "a" * 64
 
-    # compile/compile-sql bind approval_id from the query on this branch;
-    # execute binds it from the ExecutionPayload body.
+    # approval_id is supplied in both query and body: the base branch binds
+    # it from the query, the stacked Control API branch binds it from the body.
     r = client.post(f"/api/v1/compile?approval_id={approval_id}", json={
-        "mapping": m, "steps": copy_steps,
+        "mapping": m, "steps": copy_steps, "approval_id": approval_id,
     })
     assert r.status_code == 503
     assert r.json()["detail"] == "control store unavailable"
 
     r = client.post(f"/api/v1/compile-sql?approval_id={approval_id}", json={
         "mapping": m, "steps": copy_steps, "source_table": "legacy_parcel",
-        "dialect": "postgres",
+        "dialect": "postgres", "approval_id": approval_id,
     })
     assert r.status_code == 503
     assert r.json()["detail"] == "control store unavailable"
