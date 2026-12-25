@@ -424,7 +424,8 @@ class AuthStore:
                 conn,
                 f"""SELECT issuer, subject, tenant_id, roles_json, active
                     FROM {MEMBERSHIP_TABLE}
-                    WHERE issuer = ? AND subject = ? AND active = ?""",
+                    WHERE issuer = ? AND subject = ? AND active = ?
+                    ORDER BY tenant_id""",
                 (issuer, subject, True),
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -484,18 +485,13 @@ class AuthStore:
             )
             if record.used_at is not None or record.expires_at <= now:
                 return None
-            self._execute(
+            result = self._execute(
                 conn,
                 f"UPDATE {STATE_TABLE} SET used_at = ? WHERE state_hash = ? AND used_at IS NULL",
                 (_iso(now), state_hash),
             )
-            # Ensure the update applied (single-use).
-            updated = self._execute(
-                conn,
-                f"SELECT used_at FROM {STATE_TABLE} WHERE state_hash = ?",
-                (state_hash,),
-            ).fetchone()
-            if updated is None or updated["used_at"] != _iso(now):
+            # The conditional UPDATE is the single-use barrier.
+            if result.rowcount != 1:
                 return None
             return record
 
