@@ -1,6 +1,6 @@
 // src/components/Executor.tsx
 import React, { useState } from "react";
-import { executePlan, exportCsv, exportJson } from "../api";
+import { demoExecutePlan, exportCsv, exportJson } from "../api";
 import type { MappingIn, StepIn, Row } from "../api";
 
 interface Props {
@@ -25,7 +25,7 @@ export default function Executor({ mapping, steps, rows, result, setResult }: Pr
       if (showGolden && goldenJson.trim()) {
         golden = JSON.parse(goldenJson);
       }
-      const r = await executePlan({
+      const r = await demoExecutePlan({
         mapping, steps, rows,
         require_golden: showGolden && !!golden,
         golden,
@@ -41,6 +41,9 @@ export default function Executor({ mapping, steps, rows, result, setResult }: Pr
   return (
     <div className="space-y-4">
       <h2 className="text-lg font-semibold">Executor (§29)</h2>
+      <div role="note" className="rounded border border-amber-700/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+        demo-unverified — this screen runs synthetic rows through <code>/api/v1/demo/execute</code> with <code>synthetic=true</code>. Governed <code>/api/v1/execute</code> requires a server-recorded Control approval and is not available from this screen yet.
+      </div>
       {rows.length === 0 && (
         <p className="text-sm text-slate-400">No rows loaded. Go to Data Upload first.</p>
       )}
@@ -70,7 +73,7 @@ export default function Executor({ mapping, steps, rows, result, setResult }: Pr
       <button onClick={run}
         disabled={loading || rows.length === 0 || !mapping || steps.length === 0}
         className="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700 disabled:opacity-50">
-        {loading ? "Executing…" : "Run Conversion"}
+        {loading ? "Executing…" : "Run synthetic demo conversion (unverified)"}
       </button>
 
       {error && (
@@ -81,6 +84,9 @@ export default function Executor({ mapping, steps, rows, result, setResult }: Pr
 
       {result && (
         <div className="space-y-3">
+          <div role="status" className="rounded border border-amber-700/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+            {String(result.approval || "demo-unverified")} — synthetic demonstration output; not governed approval or client-ready conversion.
+          </div>
           <div className="grid grid-cols-4 gap-4 text-center">
             <div><span className="text-2xl font-bold text-blue-400">{result.converted}</span><div className="text-xs text-slate-400">Converted</div></div>
             <div><span className="text-2xl font-bold text-amber-400">{result.rejected}</span><div className="text-xs text-slate-400">Rejected</div></div>

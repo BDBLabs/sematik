@@ -92,6 +92,15 @@ export const compileSql = (m: MappingIn, steps: StepIn[], sourceTable: string, d
   api<Record<string, unknown>>("/api/v1/compile-sql", { mapping: m, steps, source_table: sourceTable, dialect });
 export const executePlan = (payload: { mapping: MappingIn; steps: StepIn[]; rows: Row[]; require_golden?: boolean; golden?: any[] }) =>
   api<Record<string, unknown>>("/api/v1/execute", payload);
+
+// Explicitly unverified synthetic demo routes. The server labels these
+// responses "demo-unverified"; they are never governed approvals.
+export const demoCompilePlan = (m: MappingIn, steps: StepIn[]) =>
+  api<Record<string, unknown>>("/api/v1/demo/compile", { mapping: m, steps });
+export const demoCompileSql = (m: MappingIn, steps: StepIn[], sourceTable: string, dialect = "postgres") =>
+  api<Record<string, unknown>>("/api/v1/demo/compile-sql", { mapping: m, steps, source_table: sourceTable, dialect });
+export const demoExecutePlan = (payload: { mapping: MappingIn; steps: StepIn[]; rows: Row[]; require_golden?: boolean; golden?: any[] }) =>
+  api<Record<string, unknown>>("/api/v1/demo/execute", { ...payload, synthetic: true });
 export const popRecon = (rows: Row[], outputs: Row[], sk: string, tk: string) =>
   api<Record<string, unknown>>("/api/v1/reconcile/population", { rows, outputs, source_key: sk, target_key: tk });
 export const recRecon = (rows: Row[], outputs: Row[], sk: string, tk: string, numericPairs: [string, string][]) =>

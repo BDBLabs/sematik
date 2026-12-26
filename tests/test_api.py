@@ -144,13 +144,39 @@ def test_candidates_detect_real_fk():
 def test_mapping_digest():
     r = client.get("/api/v1/fixture/demo-mapping")
     m = r.json()
-    # Verify this is a valid, approved mapping
+    # Verify this is a structurally complete mapping; it is not governance approval.
     r2 = client.post("/api/v1/mapping/digest", json=m)
     assert r2.status_code == 200
     info = r2.json()
     assert info["complete"] is True
     assert info["structural_complete"] is True
     assert info["structural_problems"] == []
+    assert "approved" not in info
+
+
+def test_demo_routes_are_explicitly_unverified(rows):
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    safe_steps = [s for s in steps if s["op"] in ("copy", "derive_sum")]
+    copy_steps = [s for s in steps if s["op"] == "copy"]
+
+    compiled = client.post("/api/v1/demo/compile", json={"mapping": m, "steps": safe_steps})
+    assert compiled.status_code == 200
+    assert compiled.json()["approval"] == "demo-unverified"
+
+    compiled_sql = client.post(
+        "/api/v1/demo/compile-sql",
+        json={"mapping": m, "steps": copy_steps, "source_table": "legacy_parcel"},
+    )
+    assert compiled_sql.status_code == 200
+    assert compiled_sql.json()["approval"] == "demo-unverified"
+
+    executed = client.post(
+        "/api/v1/demo/execute",
+        json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows},
+    )
+    assert executed.status_code == 200
+    assert executed.json()["approval"] == "demo-unverified"
 
 
 def test_compile_python_plan():
