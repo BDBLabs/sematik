@@ -27,8 +27,20 @@ def _question(store: SQLiteControlStore, *, resolved: bool = True, mapping_diges
     return store.append(event)
 
 
-def _golden(store: SQLiteControlStore, plan_digest: str, result: str = "PASS") -> str:
-    event = ControlEvent(kind=EventKind.GOLDEN_RUN_RECORDED, subject=f"plan:{plan_digest}", actor="golden-engine", payload={"plan_digest": plan_digest, "result": result})
+def _golden(store: SQLiteControlStore, plan_digest: str, result: str = "PASS", *,
+            mapping_digest: str = "map-a") -> str:
+    event = ControlEvent(
+        kind=EventKind.GOLDEN_RUN_RECORDED,
+        subject=f"plan:{plan_digest}",
+        actor="golden-engine",
+        payload={
+            "mapping_digest": mapping_digest,
+            "plan_digest": plan_digest,
+            "golden_set_digest": "golden-set-a",
+            "checked": 1,
+            "result": result,
+        },
+    )
     return store.append(event)
 
 
@@ -51,9 +63,10 @@ def store(tmp_path: Path) -> SQLiteControlStore:
 
 
 def test_forged_marker_object_refused():
+    from helpers import approved_mapping
+
     from sematik.approval import VerifiedApproval
     from sematik.compiler import CompilationError, PlanStep, compile_mapping
-    from helpers import approved_mapping
 
     forged = object.__new__(VerifiedApproval)
     for name, value in (
@@ -70,25 +83,26 @@ def test_forged_marker_object_refused():
 
 
 def test_verifier_capability_is_not_exposed():
-    import sematik.approval as approval
+    from sematik import approval
 
     assert not hasattr(approval, "_VERIFIER_CAPABILITY")
 
 
 def test_public_token_registration_refused():
-    import sematik.approval as approval
+    from sematik import approval
 
     assert not hasattr(approval, "register_issued_token")
 
 
 def test_copied_verified_nonce_is_not_accepted(store: SQLiteControlStore):
     from helpers import approved_mapping
+
     from sematik.approval import VerifiedApproval
     from sematik.compiler import CompilationError, PlanStep, compile_mapping
 
     mapping = approved_mapping()
     preliminary = compile_mapping(mapping, [PlanStep("copy", {"from": "a", "to": "b"})], demo=True)
-    approval_event = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), actor="a")
+    approval_event = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest(), mapping_digest=mapping.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), approver="a", policy_id="policy-a", actor="a")
     approval_id = store.append(approval_event)
     genuine, problems = verify_approval(store, approval_id, mapping.digest(), preliminary.digest(), artifact="parcel")
     assert problems == [] and genuine is not None
@@ -209,7 +223,7 @@ def test_compile_accepts_matching_verified_token(store: SQLiteControlStore):
     mapping = approved_mapping()
     plan_steps = [PlanStep("copy", {"from": "a", "to": "b"})]
     preliminary = compile_mapping(mapping, plan_steps, demo=True)
-    approval_id = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), actor="a")
+    approval_id = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest(), mapping_digest=mapping.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), approver="a", policy_id="policy-a", actor="a")
     approval_id = store.append(approval_id)
     token, problems = verify_approval(store, approval_id, mapping.digest(), preliminary.digest(), artifact="parcel")
     assert problems == []
@@ -224,7 +238,7 @@ def test_compile_refuses_mismatched_approval_plan(store: SQLiteControlStore):
 
     mapping = approved_mapping()
     preliminary = compile_mapping(mapping, [PlanStep("copy", {"from": "a", "to": "b"})], demo=True)
-    approval_event = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), actor="a")
+    approval_event = MappingApproved.create(mapping_digest=mapping.digest(), plan_digest=preliminary.digest(), golden_run_id=_golden(store, preliminary.digest(), mapping_digest=mapping.digest()), evidence_ids=(_evidence(store, mapping_digest=mapping.digest()),), resolved_question_ids=(_question(store, mapping_digest=mapping.digest()),), approver="a", policy_id="policy-a", actor="a")
     approval_id = store.append(approval_event)
     token, problems = verify_approval(store, approval_id, mapping.digest(), preliminary.digest(), artifact="parcel")
     assert problems == []
@@ -275,9 +289,10 @@ def test_contradicting_evidence_requires_citing_resolved_question(store: SQLiteC
     assert question_event is not None
     cited_question = ControlEvent(kind=EventKind.QUESTION_RESOLVED, subject="parcel", actor="reviewer", payload={"mapping_digest": "map-a", "artifact": "parcel", "resolution": "resolved", "cited_evidence_ids": [contradiction]})
     cited_question_id = store.append(cited_question)
-    approval = MappingApproved.create(mapping_digest="map-a", plan_digest="plan-a", golden_run_id=golden, evidence_ids=(contradiction,), resolved_question_ids=(cited_question_id,), actor="a")
+    approval = MappingApproved.create(mapping_digest="map-a", plan_digest="plan-a", golden_run_id=golden, evidence_ids=(contradiction,), resolved_question_ids=(cited_question_id,), approver="a", policy_id="policy-a", actor="a")
     approval_id = store.append(approval)
-    token, _problems = verify_approval(store, approval_id, "map-a", "plan-a", artifact="parcel")
+    token, problems = verify_approval(store, approval_id, "map-a", "plan-a", artifact="parcel")
+    assert problems == []
     assert token is not None
 
 
@@ -299,7 +314,7 @@ def test_resolved_question_identity_closes_raised_question(store: SQLiteControlS
 
 
 def test_omitted_contradiction_evidence_refused(store: SQLiteControlStore):
-    contradiction = _evidence(store, stance="CONTRADICTS", artifact="parcel")
+    _evidence(store, stance="CONTRADICTS", artifact="parcel")
     question = _question(store)
     golden = _golden(store, "plan-a")
     approval = MappingApproved.create(mapping_digest="map-a", plan_digest="plan-a", golden_run_id=golden, evidence_ids=(question,), resolved_question_ids=(question,), actor="a")
@@ -359,3 +374,156 @@ def test_unresolved_contradiction_refused(store: SQLiteControlStore):
     token, problems = verify_approval(store, approval_id, "map-a", "plan-a", artifact="parcel")
     assert token is None
     assert any("contradict" in problem.lower() for problem in problems)
+
+
+def test_approval_requires_approver_policy_and_actor_binding(store: SQLiteControlStore):
+    evidence = _evidence(store)
+    question = _question(store)
+    golden = _golden(store, "plan-a")
+    cases = [
+        ({"approver": "", "policy_id": "policy-a", "actor": "a"}, "approver"),
+        ({"approver": "a", "policy_id": "", "actor": "a"}, "policy"),
+        ({"approver": "approver-a", "policy_id": "policy-a", "actor": "a"}, "does not match"),
+    ]
+    for fields, expected in cases:
+        approval = MappingApproved.create(
+            mapping_digest="map-a",
+            plan_digest="plan-a",
+            golden_run_id=golden,
+            evidence_ids=(evidence,),
+            resolved_question_ids=(question,),
+            **fields,
+        )
+        approval_id = store.append(approval)
+        token, problems = verify_approval(
+            store, approval_id, "map-a", "plan-a", artifact="parcel"
+        )
+        assert token is None
+        assert any(expected in problem.lower() for problem in problems)
+
+
+def test_golden_event_requires_mapping_golden_set_and_checked(store: SQLiteControlStore):
+    evidence = _evidence(store)
+    question = _question(store)
+    cases = [
+        (
+            {
+                "mapping_digest": "map-b",
+                "plan_digest": "plan-a",
+                "golden_set_digest": "set-a",
+                "checked": 1,
+                "result": "PASS",
+            },
+            "different mapping digest",
+        ),
+        (
+            {
+                "mapping_digest": "map-a",
+                "plan_digest": "plan-a",
+                "golden_set_digest": "",
+                "checked": 1,
+                "result": "PASS",
+            },
+            "golden set",
+        ),
+        (
+            {
+                "mapping_digest": "map-a",
+                "plan_digest": "plan-a",
+                "golden_set_digest": "set-a",
+                "checked": 0,
+                "result": "PASS",
+            },
+            "checked no records",
+        ),
+    ]
+    for payload, expected in cases:
+        golden = store.append(
+            ControlEvent(
+                kind=EventKind.GOLDEN_RUN_RECORDED,
+                subject="plan:plan-a",
+                actor="golden-engine",
+                payload=payload,
+            )
+        )
+        approval = MappingApproved.create(
+            mapping_digest="map-a",
+            plan_digest="plan-a",
+            golden_run_id=golden,
+            evidence_ids=(evidence,),
+            resolved_question_ids=(question,),
+            approver="a",
+            policy_id="policy-a",
+            actor="a",
+        )
+        approval_id = store.append(approval)
+        token, problems = verify_approval(
+            store, approval_id, "map-a", "plan-a", artifact="parcel"
+        )
+        assert token is None
+        assert any(expected in problem.lower() for problem in problems)
+
+
+def test_evidence_must_match_verified_artifact(store: SQLiteControlStore):
+    evidence = _evidence(store, artifact="other-artifact")
+    question = _question(store, artifact="parcel")
+    golden = _golden(store, "plan-a")
+    approval = MappingApproved.create(
+        mapping_digest="map-a",
+        plan_digest="plan-a",
+        golden_run_id=golden,
+        evidence_ids=(evidence,),
+        resolved_question_ids=(question,),
+        approver="a",
+        policy_id="policy-a",
+        actor="a",
+    )
+    approval_id = store.append(approval)
+    token, problems = verify_approval(
+        store, approval_id, "map-a", "plan-a", artifact="parcel"
+    )
+    assert token is None
+    assert any("artifact" in problem.lower() for problem in problems)
+
+
+def test_resolution_must_match_verified_artifact(store: SQLiteControlStore):
+    raised = store.append(
+        ControlEvent(
+            kind=EventKind.QUESTION_RAISED,
+            subject="artifact:parcel",
+            actor="reviewer",
+            payload={"artifact": "parcel", "question_id": "Q-1"},
+        )
+    )
+    resolved = store.append(
+        ControlEvent(
+            kind=EventKind.QUESTION_RESOLVED,
+            subject="artifact:parcel",
+            actor="reviewer",
+            payload={
+                "artifact": "other-artifact",
+                "mapping_digest": "map-a",
+                "question_id": "Q-1",
+                "resolution": "answer",
+            },
+        )
+    )
+    evidence = _evidence(store)
+    golden = _golden(store, "plan-a")
+    approval = MappingApproved.create(
+        mapping_digest="map-a",
+        plan_digest="plan-a",
+        golden_run_id=golden,
+        evidence_ids=(evidence,),
+        resolved_question_ids=(resolved,),
+        approver="a",
+        policy_id="policy-a",
+        actor="a",
+    )
+    approval_id = store.append(approval)
+    token, problems = verify_approval(
+        store, approval_id, "map-a", "plan-a", artifact="parcel"
+    )
+    assert token is None
+    assert raised
+    assert any("artifact" in problem.lower() for problem in problems)

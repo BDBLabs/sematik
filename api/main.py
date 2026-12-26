@@ -9,7 +9,6 @@ Run locally:  uvicorn api.main:app --reload --port 8000
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -28,7 +27,7 @@ try:
 except Exception:  # noqa: BLE001, S110 - sys.path setup is best-effort at import time
     pass  # pragma: no cover
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -36,12 +35,14 @@ from pydantic import BaseModel, Field
 
 from api.auth import authorize_resource, require_action
 from api.auth_routes import router as auth_router
+from api.control import bind_control_store, get_control_store
+from api.control import router as control_router
 from api.documents import router as document_router
+from api.mapping_dto import MappingIn, StepIn, to_mapping, to_step
 from api.projects import router as project_router
 from sematik.access import Principal, ResourceScope
 from sematik.compiler import (
     CompilationError,
-    PlanStep,
     compile_mapping,
     compile_mapping_to_sql,
     sql_plan_digest,
@@ -57,7 +58,6 @@ from sematik.entropy import (
     semantic_entropy,
     semantic_entropy_flagged,
 )
-from sematik.mapping import Mapping
 from sematik.model import Confidence, Provenance, SemanticHypothesis
 from sematik.reconcile import (
     population_reconcile,
@@ -77,37 +77,6 @@ class ColumnData(BaseModel):
 
     name: str
     values: list[Any]
-
-
-class LevelIn(BaseModel):
-    level: int
-    kind: str
-    statement: str
-    context: dict[str, Any] = Field(default_factory=dict)
-
-
-class MappingIn(BaseModel):
-    """JSON representation of a Mapping (spec §13 seven levels)."""
-
-    source_artifact: str
-    canonical_concept: str
-    target_artifact: str = ""
-    levels: list[LevelIn] = Field(default_factory=list)
-    confidence: dict[str, Any] = Field(default_factory=lambda: {"overall": 1.0})
-    rule_refs: list[str] = Field(default_factory=list)
-    domain_pack: str = ""
-    approved_by: str = ""
-    approval_ref: str = ""
-    version: str = ""
-    evidence_refs: list[str] = Field(default_factory=list)
-    blocking_question_ids: list[str] = Field(default_factory=list)
-    golden_plan_digest: str = ""
-    id: str | None = None  # override the UUID-generated id (for testing)
-
-
-class StepIn(BaseModel):
-    op: str
-    args: dict[str, Any] = Field(default_factory=dict)
 
 
 class HypothesisIn(BaseModel):
@@ -144,39 +113,6 @@ class TableData(BaseModel):
 # ---------------------------------------------------------------------------
 
 _RECONCILE_FIELDS = {"source_key", "target_key", "numeric_pairs"}
-
-
-def _to_mapping(m: MappingIn) -> Mapping:
-    """Build a Mapping object from the API DTO."""
-    conf = m.confidence
-    confidence = Confidence(
-        overall=conf.get("overall", 1.0),
-        drivers=tuple(conf.get("drivers", ())),
-        calibrated=conf.get("calibrated", True),
-    )
-    mapping = Mapping(
-        source_artifact=m.source_artifact,
-        canonical_concept=m.canonical_concept,
-        target_artifact=m.target_artifact,
-        confidence=confidence,
-        rule_refs=list(m.rule_refs),
-        domain_pack=m.domain_pack,
-        approved_by=m.approved_by,
-        approval_ref=m.approval_ref,
-        version=m.version,
-        evidence_refs=list(m.evidence_refs),
-        blocking_question_ids=list(m.blocking_question_ids),
-        golden_plan_digest=m.golden_plan_digest,
-    )
-    for lv in m.levels:
-        mapping.add_level(lv.level, lv.kind, lv.statement, **lv.context)
-    if m.id is not None:
-        mapping.id = m.id
-    return mapping
-
-
-def _to_step(s: StepIn) -> PlanStep:
-    return PlanStep(s.op, s.args)
 
 
 def _to_hypotheses(hs: list[HypothesisIn]) -> list[SemanticHypothesis]:
@@ -235,7 +171,9 @@ app = FastAPI(
 )
 
 _OPS_LOG = logging.getLogger("sematik.operational")
-_PRIVATE_PATHS = ("/api/v1/auth", "/api/v1/documents", "/api/v1/projects")
+_PRIVATE_PATHS = (
+    "/api/v1/auth", "/api/v1/documents", "/api/v1/projects", "/api/v1/control",
+)
 
 
 def _log_event(event: str, **fields: Any) -> None:
@@ -316,19 +254,6 @@ def _database_ready() -> bool:
             return store._execute(conn, "SELECT 1").fetchone() is not None
     except Exception:  # noqa: BLE001 - readiness exposes no driver detail
         return False
-
-
-def _configured_control_store():
-    """Return a durable Control store only for configured PostgreSQL.
-
-    Governance is unavailable unless the project database is PostgreSQL and
-    the tenant-scoped control table/migration is installed.
-    """
-    dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
-    if not dsn:
-        return None
-    from sematik.control import PostgresControlStore
-    return PostgresControlStore(postgres_dsn=dsn)
 
 
 def _object_storage_ready() -> bool:
@@ -422,7 +347,7 @@ def candidates(data: TableData) -> list[dict[str, Any]]:
 @app.post("/api/v1/mapping/digest", dependencies=[Depends(require_action("conversion:plan"))])
 def mapping_digest(m: MappingIn) -> dict[str, Any]:
     """Compute a mapping's digest, completeness, and approval status."""
-    mapping = _to_mapping(m)
+    mapping = to_mapping(m)
     return {
         "digest": mapping.digest(),
         "complete": mapping.complete(),
@@ -434,9 +359,9 @@ def mapping_digest(m: MappingIn) -> dict[str, Any]:
 @app.post("/api/v1/demo/compile", dependencies=[Depends(require_action("conversion:plan"))])
 def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
     """Synthetic, explicitly unverified compile-only demo route."""
-    m = _to_mapping(mapping)
+    m = to_mapping(mapping)
     try:
-        plan = compile_mapping(m, [_to_step(s) for s in steps], demo=True)
+        plan = compile_mapping(m, [to_step(s) for s in steps], demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -450,30 +375,38 @@ def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
 
 @app.post("/api/v1/compile", dependencies=[Depends(require_action("conversion:plan"))])
 def compile(request: Request,
-            mapping: MappingIn, steps: list[StepIn], approval_id: str | None = None,
-            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
+            mapping: MappingIn, steps: list[StepIn], approval_id: str | None = Body(None),
+            store: Annotated[Any, Depends(get_control_store)] = None,
+            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+            response: Response = None) -> dict[str, Any]:
     """Compile an approved Mapping + steps into an executable TransformationPlan."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    store = _configured_control_store()
     if store is None:
         raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
-    m = _to_mapping(mapping)
+    m = to_mapping(mapping)
     try:
-        plan = compile_mapping(m, [_to_step(s) for s in steps], demo=True)
+        plan = compile_mapping(m, [to_step(s) for s in steps], demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    from sematik.control import ScopedControlStore, verify_approval
-    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    token, problems = verify_approval(
-        scoped, approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
-    )
+    from sematik.control import verify_approval
+    scoped = bind_control_store(store, principal)
+    try:
+        token, problems = verify_approval(
+            scoped, approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:
-        governed = compile_mapping(m, [_to_step(s) for s in steps], approval=token)
+        governed = compile_mapping(m, [to_step(s) for s in steps], approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {
         "approval_id": approval_id,
         "plan_digest": governed.digest(),
@@ -492,10 +425,10 @@ def demo_compile_sql(mapping: MappingIn, steps: list[StepIn],
     Fail-closed: ``code_translate`` and ``assert_not_null`` have no safe
     single-SELECT lowering and are refused.  SQL comment fields are
     sanitized to prevent injection (#30 HIGH follow-up)."""
-    m = _to_mapping(mapping)
+    m = to_mapping(mapping)
     try:
         sql = compile_mapping_to_sql(
-            m, [_to_step(s) for s in steps], source_table=source_table,
+            m, [to_step(s) for s in steps], source_table=source_table,
             dialect=dialect,
             demo=True,
         )
@@ -509,28 +442,34 @@ def compile_sql(request: Request,
                 mapping: MappingIn, steps: list[StepIn],
                 source_table: str = Body(...),
                 dialect: str = Body("postgres"),
-                approval_id: str | None = None,
-                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
+                approval_id: str | None = Body(None),
+                store: Annotated[Any, Depends(get_control_store)] = None,
+                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+                response: Response = None) -> dict[str, Any]:
     """Governed SQL lowering; control-store resolution is required."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    store = _configured_control_store()
     if store is None:
         raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
-    m = _to_mapping(mapping)
-    sql_steps = [_to_step(s) for s in steps]
+    m = to_mapping(mapping)
+    sql_steps = [to_step(s) for s in steps]
     try:
         sql = compile_mapping_to_sql(m, sql_steps, source_table=source_table,
                                      dialect=dialect, demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    from sematik.control import ScopedControlStore, verify_approval
-    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    plan = compile_mapping(m, sql_steps, demo=True)
+    from sematik.control import verify_approval
+    scoped = bind_control_store(store, principal)
+    compile_mapping(m, sql_steps, demo=True)
     sql_digest = sql_plan_digest(m, sql_steps, source_table=source_table, dialect=dialect)
-    token, problems = verify_approval(
-        scoped, approval_id, m.digest(), sql_digest, artifact=m.source_artifact,
-    )
+    try:
+        token, problems = verify_approval(
+            scoped, approval_id, m.digest(), sql_digest, artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:
@@ -538,6 +477,8 @@ def compile_sql(request: Request,
                                      dialect=dialect, approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {"approval_id": approval_id, "sql": sql}
 
 
@@ -550,8 +491,8 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
     """Synthetic, explicitly unverified demo execution route."""
     if not payload.synthetic:
         raise HTTPException(status_code=400, detail="synthetic=true is required for demo execution")
-    m = _to_mapping(payload.mapping)
-    steps = [_to_step(s) for s in payload.steps]
+    m = to_mapping(payload.mapping)
+    steps = [to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps, demo=True)
         run = run_conversion(
@@ -583,25 +524,31 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
 @app.post("/api/v1/execute", dependencies=[Depends(require_action("conversion:execute"))])
 def execute(request: Request,
             payload: ExecutionPayload,
-            principal: Annotated[Principal, Depends(require_action("conversion:execute"))]) -> dict[str, Any]:
+            store: Annotated[Any, Depends(get_control_store)] = None,
+            principal: Annotated[Principal, Depends(require_action("conversion:execute"))] = None,
+            response: Response = None) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
-    m = _to_mapping(payload.mapping)
+    m = to_mapping(payload.mapping)
     if not payload.approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
-    store = _configured_control_store()
     if store is None:
         raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
 
-    steps = [_to_step(s) for s in payload.steps]
+    steps = [to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps, demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    from sematik.control import ScopedControlStore, verify_approval
-    scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    token, problems = verify_approval(
-        scoped, payload.approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
-    )
+    from sematik.control import verify_approval
+    scoped = bind_control_store(store, principal)
+    try:
+        token, problems = verify_approval(
+            scoped, payload.approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:
@@ -622,6 +569,8 @@ def execute(request: Request,
         )
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {
         "converted": run.converted,
         "rejected": run.rejected,
@@ -805,6 +754,7 @@ async def project_cache_policy(request: Request, call_next):
 
 
 app.include_router(project_router)
+app.include_router(control_router)
 app.include_router(auth_router)
 app.include_router(document_router)
 

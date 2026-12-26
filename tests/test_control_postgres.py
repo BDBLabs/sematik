@@ -1,6 +1,13 @@
 from pathlib import Path
 
-from sematik.control import ControlEvent, EventKind, MappingApproved, PostgresControlStore
+import pytest
+
+from sematik.control import (
+    ControlEvent,
+    EventKind,
+    MappingApproved,
+    PostgresControlStore,
+)
 
 
 def test_control_migration_declares_control_table():
@@ -50,3 +57,29 @@ def test_postgres_control_row_rejects_stored_id_mismatch():
         assert "stored event ID mismatch" in str(exc)
     else:
         raise AssertionError("stored ID mismatch was accepted")
+
+
+def test_postgres_control_append_rejects_actor_mismatch_before_connection():
+    store = PostgresControlStore(postgres_dsn="postgresql://unused")
+    event = ControlEvent(
+        EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "actor-a", {"stance": "SUPPORTS"}
+    )
+    with pytest.raises(ValueError, match="does not match authenticated actor"):
+        store.append(event, tenant_id="tenant-a", issuer="issuer-a", actor_id="actor-b")
+
+
+def test_scoped_control_store_requires_full_context_and_binds_actor():
+    store = PostgresControlStore(postgres_dsn="postgresql://unused")
+    with pytest.raises(ValueError, match="tenant_id, issuer, and actor_id"):
+        store.scoped(tenant_id="tenant-a", issuer="", actor_id="actor-a")
+    with pytest.raises(ValueError, match="tenant_id, issuer, and actor_id"):
+        store.scoped(tenant_id="", issuer="issuer-a", actor_id="actor-a")
+
+    scoped = store.scoped(
+        tenant_id="tenant-a", issuer="issuer-a", actor_id="actor-a"
+    )
+    event = ControlEvent(
+        EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "actor-b", {"stance": "SUPPORTS"}
+    )
+    with pytest.raises(ValueError, match="does not match authenticated actor"):
+        scoped.append(event)
