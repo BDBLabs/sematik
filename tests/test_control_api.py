@@ -923,3 +923,168 @@ def test_control_store_failures_return_503(control_client):
         },
     )
     assert governed.status_code == 503
+
+
+def test_supports_evidence_must_be_listed_in_approval(control_client):
+    """F2: Unlisted SUPPORTS evidence is rejected at approval time."""
+    client = control_client
+    digest = _mapping_digest(client)
+
+    # Create two SUPPORTS evidence events.
+    support1 = _create_evidence(client, digest, content_digest="d" * 64)
+    assert support1.status_code == 201
+    support1_id = support1.json()["event_id"]
+
+    support2 = _create_evidence(client, digest, content_digest="e" * 64)
+    assert support2.status_code == 201
+    support2_id = support2.json()["event_id"]
+
+    # Create a CONTRADICTS evidence and resolve it.
+    contradiction = _create_evidence(
+        client, digest, stance="CONTRADICTS", content_digest=CONTRADICTION_DIGEST
+    )
+    assert contradiction.status_code == 201
+    contradiction_id = contradiction.json()["event_id"]
+
+    question = _raise_question(client, digest)
+    assert question.status_code == 201
+    question_event_id = question.json()["event_id"]
+
+    resolved = _resolve_question(
+        client, question_event_id, cited_evidence_ids=[contradiction_id]
+    )
+    assert resolved.status_code == 201
+    resolved_id = resolved.json()["event_id"]
+
+    # Create golden run.
+    python_plan = _python_plan()
+    golden = _create_golden(client, python_plan)
+    assert golden.status_code == 201
+    golden_run_id = golden.json()["event_id"]
+
+    # Approval that lists only one of the two SUPPORTS evidence is rejected.
+    partial_approval = _create_approval(
+        client,
+        python_plan,
+        golden_run_id=golden_run_id,
+        evidence_ids=[support1_id, contradiction_id],  # Missing support2_id
+        resolved_question_ids=[resolved_id],
+    )
+    assert partial_approval.status_code == 409
+    assert "supporting evidence" in partial_approval.json()["detail"].lower()
+    assert support2_id in partial_approval.json()["detail"]
+
+    # Approval that lists both SUPPORTS and the CONTRADICTS succeeds.
+    full_approval = _create_approval(
+        client,
+        python_plan,
+        golden_run_id=golden_run_id,
+        evidence_ids=[support1_id, support2_id, contradiction_id],
+        resolved_question_ids=[resolved_id],
+    )
+    assert full_approval.status_code == 201, full_approval.text
+
+
+def test_governed_routes_return_no_store(control_client):
+    """F4: Governed /compile, /compile-sql, /execute return Cache-Control: no-store."""
+    client = control_client
+    digest = _mapping_digest(client)
+
+    # Set up a complete approval lifecycle.
+    support = _create_evidence(client, digest)
+    assert support.status_code == 201
+    support_id = support.json()["event_id"]
+
+    contradiction = _create_evidence(
+        client, digest, stance="CONTRADICTS", content_digest=CONTRADICTION_DIGEST
+    )
+    assert contradiction.status_code == 201
+    contradiction_id = contradiction.json()["event_id"]
+
+    question = _raise_question(client, digest)
+    assert question.status_code == 201
+    question_event_id = question.json()["event_id"]
+
+    resolved = _resolve_question(
+        client, question_event_id, cited_evidence_ids=[contradiction_id]
+    )
+    assert resolved.status_code == 201
+    resolved_id = resolved.json()["event_id"]
+
+    python_plan = _python_plan()
+    golden = _create_golden(client, python_plan)
+    assert golden.status_code == 201
+    golden_run_id = golden.json()["event_id"]
+
+    approval = _create_approval(
+        client,
+        python_plan,
+        golden_run_id=golden_run_id,
+        evidence_ids=[support_id, contradiction_id],
+        resolved_question_ids=[resolved_id],
+    )
+    assert approval.status_code == 201, approval.text
+    approval_id = approval.json()["approval_id"]
+
+    # Test /api/v1/compile
+    compiled = _post(
+        client,
+        "/api/v1/compile",
+        "analyst-a",
+        json={
+            "mapping": _mapping_payload(),
+            "steps": COPY_STEPS,
+            "approval_id": approval_id,
+        },
+    )
+    assert compiled.status_code == 200, compiled.text
+    assert compiled.headers.get("cache-control") == "no-store"
+
+    # Test /api/v1/compile-sql
+    sql_plan = {
+        "kind": "sql",
+        "mapping": _mapping_payload(),
+        "steps": COPY_STEPS,
+        "source_table": "legacy_parcel",
+        "dialect": "postgres",
+    }
+    sql_golden = _create_golden(client, sql_plan)
+    assert sql_golden.status_code == 201
+    sql_approval = _create_approval(
+        client,
+        sql_plan,
+        golden_run_id=sql_golden.json()["event_id"],
+        evidence_ids=[support_id, contradiction_id],
+        resolved_question_ids=[resolved_id],
+    )
+    assert sql_approval.status_code == 201, sql_approval.text
+
+    compiled_sql = _post(
+        client,
+        "/api/v1/compile-sql",
+        "analyst-a",
+        json={
+            "mapping": _mapping_payload(),
+            "steps": COPY_STEPS,
+            "source_table": "legacy_parcel",
+            "dialect": "postgres",
+            "approval_id": sql_approval.json()["approval_id"],
+        },
+    )
+    assert compiled_sql.status_code == 200, compiled_sql.text
+    assert compiled_sql.headers.get("cache-control") == "no-store"
+
+    # Test /api/v1/execute
+    executed = _post(
+        client,
+        "/api/v1/execute",
+        "operator-a",
+        json={
+            "mapping": _mapping_payload(),
+            "steps": COPY_STEPS,
+            "approval_id": approval_id,
+            "rows": [{"_id": "row-1", "APN": "001-002"}],
+        },
+    )
+    assert executed.status_code == 200, executed.text
+    assert executed.headers.get("cache-control") == "no-store"

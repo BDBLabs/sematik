@@ -646,6 +646,22 @@ def approval_event_problems(
                     f"contradicting evidence {eid} is not cited by a resolved question"
                 )
 
+    # Discover all supporting evidence for this mapping and ensure it is
+    # listed in the approval's evidence_ids.
+    listed_evidence_ids = set(event.evidence_ids)
+    for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
+        for eid in store.resolve_subject(subject_id):
+            evidence = store.get(eid)
+            if (
+                evidence is not None
+                and evidence.kind == EventKind.EVIDENCE_ATTACHED
+                and str(evidence.payload.get("stance", "")).upper() == "SUPPORTS"
+                and eid not in listed_evidence_ids
+            ):
+                problems.append(
+                    f"supporting evidence {eid} is not listed in the approval"
+                )
+
     # Every raised question touching the artifact must have a resolution for
     # the same question identity and artifact.
     raised_question_ids: set[str] = set()

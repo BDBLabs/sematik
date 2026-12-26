@@ -27,7 +27,7 @@ try:
 except Exception:  # noqa: BLE001, S110 - sys.path setup is best-effort at import time
     pass  # pragma: no cover
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -377,7 +377,8 @@ def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
 def compile(request: Request,
             mapping: MappingIn, steps: list[StepIn], approval_id: str | None = Body(None),
             store: Annotated[Any, Depends(get_control_store)] = None,
-            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
+            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+            response: Response = None) -> dict[str, Any]:
     """Compile an approved Mapping + steps into an executable TransformationPlan."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
@@ -404,6 +405,8 @@ def compile(request: Request,
         governed = compile_mapping(m, [to_step(s) for s in steps], approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {
         "approval_id": approval_id,
         "plan_digest": governed.digest(),
@@ -441,7 +444,8 @@ def compile_sql(request: Request,
                 dialect: str = Body("postgres"),
                 approval_id: str | None = Body(None),
                 store: Annotated[Any, Depends(get_control_store)] = None,
-                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None) -> dict[str, Any]:
+                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+                response: Response = None) -> dict[str, Any]:
     """Governed SQL lowering; control-store resolution is required."""
     if not approval_id:
         raise HTTPException(status_code=400, detail="verified approval_id is required")
@@ -473,6 +477,8 @@ def compile_sql(request: Request,
                                      dialect=dialect, approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {"approval_id": approval_id, "sql": sql}
 
 
@@ -519,7 +525,8 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
 def execute(request: Request,
             payload: ExecutionPayload,
             store: Annotated[Any, Depends(get_control_store)] = None,
-            principal: Annotated[Principal, Depends(require_action("conversion:execute"))] = None) -> dict[str, Any]:
+            principal: Annotated[Principal, Depends(require_action("conversion:execute"))] = None,
+            response: Response = None) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
     m = to_mapping(payload.mapping)
     if not payload.approval_id:
@@ -562,6 +569,8 @@ def execute(request: Request,
         )
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {
         "converted": run.converted,
         "rejected": run.rejected,
