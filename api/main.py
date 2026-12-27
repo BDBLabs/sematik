@@ -129,6 +129,13 @@ class ExecutionPayload(BaseModel):
     domain_pack_version: str = "cpasf@0.1.0"
     golden: list[dict[str, Any]] | None = None
     require_golden: bool = False
+    # P1.1: optional structural temporal scope. Maps TemporalContext
+    # dimension names (effective_date, transaction_date,
+    # system_recorded_date, observation_date, filing_date, period) to source
+    # row keys. Absent/blank values stay unknown and surface in the run
+    # report's temporal_uncertainty flags; declared-but-unparseable values
+    # reject the record (phase "temporal"), never default.
+    temporal_fields: dict[str, str] | None = None
 
 
 class TableData(BaseModel):
@@ -171,6 +178,23 @@ def _to_mapping(m: MappingIn) -> Mapping:
     if m.id is not None:
         mapping.id = m.id
     return mapping
+
+
+def _temporal_hook(field_map: dict[str, str] | None):
+    """Build the runner's per-row temporal extractor, or None (P1.1).
+
+    Raises ``ValueError`` for dimension names outside the structural layer;
+    callers translate that into a 400 before any record is processed."""
+    if not field_map:
+        return None
+    from sematik.temporal import temporal_context_from_row, validate_temporal_field_map
+
+    validate_temporal_field_map(field_map)
+
+    def hook(row: dict[str, Any]):
+        return temporal_context_from_row(row, field_map)
+
+    return hook
 
 
 def _to_step(s: StepIn) -> PlanStep:
@@ -482,6 +506,10 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
     """Synthetic, explicitly unverified demo execution route."""
     if not payload.synthetic:
         raise HTTPException(status_code=400, detail="synthetic=true is required for demo execution")
+    try:
+        temporal_of = _temporal_hook(payload.temporal_fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     m = _to_mapping(payload.mapping)
     steps = [_to_step(s) for s in payload.steps]
     try:
@@ -493,6 +521,7 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
             engine_version="0.0.1",
             provenance_of=lambda r: Provenance(
                 source_system="api", source_record=str(r.get("_id", "?"))),
+            temporal_of=temporal_of,
             demo=True,
             golden=payload.golden,
             require_golden=payload.require_golden,
@@ -509,6 +538,8 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
         "assertions": [],
         "manifest_hash": run.manifest_hash(),
         "plan_digest": plan.digest(),
+        "temporal_coverage": run.temporal_coverage,
+        "temporal_uncertainty": run.temporal_uncertainty,
     }
 
 
@@ -521,6 +552,10 @@ def execute(payload: ExecutionPayload) -> dict[str, Any]:
     raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
 
     # Reached only when a configured Control store supplies VerifiedApproval.
+    try:
+        temporal_of = _temporal_hook(payload.temporal_fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     steps = [_to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps)
@@ -534,6 +569,7 @@ def execute(payload: ExecutionPayload) -> dict[str, Any]:
             engine_version="0.0.1",
             provenance_of=lambda r: Provenance(
                 source_system="api", source_record=str(r.get("_id", "?"))),
+            temporal_of=temporal_of,
             golden=payload.golden,
             require_golden=payload.require_golden,
         )
@@ -553,6 +589,8 @@ def execute(payload: ExecutionPayload) -> dict[str, Any]:
         ],
         "manifest_hash": run.manifest_hash(),
         "plan_digest": plan.digest(),
+        "temporal_coverage": run.temporal_coverage,
+        "temporal_uncertainty": run.temporal_uncertainty,
     }
 
 

@@ -41,6 +41,17 @@ class Mapping:
         self.levels.append(MappingLevel(level=level, kind=kind,
                                         statement=statement, context=context))
 
+    def authority_statement(self) -> str:
+        """The level-6 (authority) statement this mapping carries, if any.
+
+        Converted assertions cite this as their authority; an empty string
+        means the mapping records no authority level (surfaces in the run
+        report, never invented)."""
+        for lvl in self.levels:
+            if lvl.level == 6 and lvl.statement.strip():
+                return lvl.statement.strip()
+        return ""
+
     def __post_init__(self) -> None:
         """Validate evidence and question references at construction (#24).
 

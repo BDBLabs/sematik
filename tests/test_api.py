@@ -367,3 +367,65 @@ def test_semantic_entropy_flagged_never_raises():
     assert "entropy" in result
     assert len(result["warnings"]) == 1
     assert "uncalibrated" in result["warnings"][0]
+
+
+# ---------------------------------------------------------------------------
+# P1.1 — structural temporal scope on the demo execution path
+# ---------------------------------------------------------------------------
+
+def _demo_execution(rows, **extra):
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    payload = {"mapping": m, "steps": steps, "synthetic": True, "rows": rows}
+    payload.update(extra)
+    return client.post("/api/v1/demo/execute", json=payload)
+
+
+def test_demo_execute_temporal_fields_report(rows):
+    dated = [dict(row, eff="2026-01-15", per="2026-Q1") for row in rows]
+    r = _demo_execution(dated, temporal_fields={
+        "effective_date": "eff", "period": "per",
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # r3 (XFER=UNK9) is still rejected at execution; the three converted
+    # assertions each carry two temporal dimensions.
+    assert body["converted"] == 3 and body["rejected"] == 1
+    assert body["temporal_coverage"] == {"effective_date": 3, "period": 3}
+    assert body["temporal_uncertainty"] == []
+
+
+def test_demo_execute_without_temporal_fields_flags_uncertainty(rows):
+    r = _demo_execution(rows)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["converted"] == 3
+    assert body["temporal_coverage"] == {}
+    # Zero temporal dimensions is an honest unknown: every converted
+    # assertion is flagged in the run report.
+    assert len(body["temporal_uncertainty"]) == 3
+
+
+def test_demo_execute_unparseable_temporal_rejects_record(rows):
+    dated = [dict(row, eff="2026-01-15", per="2026-Q1") for row in rows]
+    dated[2]["eff"] = "not-a-date"  # the XFER=UNK9 row also fails execution
+    r = _demo_execution(dated, temporal_fields={
+        "effective_date": "eff", "period": "per",
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["converted"] == 3
+    assert body["rejected"] == 1
+    assert body["converted"] + body["rejected"] == body["total"]
+    exception = body["exceptions"][0]
+    # Temporal integrity is checked before execution: the junk date rejects
+    # the record with an explicit phase instead of a silent default.
+    assert exception["phase"] == "temporal"
+    assert "ISO date" in exception["reason"]
+    assert exception["record_id"] == "r3"
+
+
+def test_demo_execute_invalid_temporal_dimension_rejected(rows):
+    r = _demo_execution(rows, temporal_fields={"birth_date": "eff"})
+    assert r.status_code == 400
+    assert "unknown temporal dimension" in r.json()["detail"]

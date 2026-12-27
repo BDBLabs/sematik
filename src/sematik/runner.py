@@ -24,7 +24,8 @@ from .compiler import (
     assertion_from_plan_output,
 )
 from .mapping import Mapping
-from .model import Assertion, Provenance
+from .model import Assertion, Provenance, TemporalContext
+from .temporal import temporal_coverage, temporal_uncertainty_flags
 
 
 def _digest(obj: Any) -> str:
@@ -54,8 +55,11 @@ class ConversionRun:
     exceptions: list[RunException] = field(default_factory=list)
     outputs: list[dict[str, Any]] = field(default_factory=list)
     assertions: list[Assertion] = field(default_factory=list)
+    # P1.1 structural temporal report (derived from assertions; not part of
+    # the manifest digest, which binds plan/outputs/exceptions/assertions).
+    temporal_coverage: dict[str, int] = field(default_factory=dict)
+    temporal_uncertainty: list[dict] = field(default_factory=list)
     golden: dict[str, Any] | None = None
-    approval_digest: str = ""
     approval_digest: str = ""
 
     def manifest_hash(self) -> str:
@@ -72,7 +76,6 @@ class ConversionRun:
             "exceptions": _digest([vars(e) for e in self.exceptions]),
             "assertions": _digest([a.fingerprint() for a in self.assertions]),
             "golden_ok": None if self.golden is None else self.golden.get("ok"),
-            "approval_digest": self.approval_digest,
             "approval_digest": self.approval_digest,
         }
         return _digest(payload)
@@ -98,6 +101,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                    mapping: Mapping, *, source_snapshot: str,
                    domain_pack_version: str, engine_version: str,
                    provenance_of: Callable[[dict[str, Any]], Provenance | None],
+                   temporal_of: Callable[[dict[str, Any]], TemporalContext | None] | None = None,
                    approval: Any = None,
                    demo: bool = False,
                    golden: list[dict[str, Any]] | None = None,
@@ -123,6 +127,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
     if not callable(provenance_of):
         raise CompilationError(
             "provenance_of is required: every converted record must carry source lineage")
+    if temporal_of is not None and not callable(temporal_of):
+        raise CompilationError("temporal_of must be callable when provided")
     if require_golden:
         # The exact immutable plan proves itself against required evidence
         # BEFORE any source row converts — a failing anchor means the
@@ -137,6 +143,9 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         plan_digest=plan.digest(),
         approval_digest=approval.approval_digest if approval is not None else "",
     )
+    # The mapping's level-6 authority statement, cited by every assertion
+    # (empty when the mapping records no authority level — never invented).
+    authority = mapping.authority_statement()
     source_hash = hashlib.sha256()
 
     def reject(
@@ -164,7 +173,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         rid = str(row.get("_id", "?"))
         try:
             provenance = provenance_of(row)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - a provenance hook failure rejects
+            # the record, never aborts the batch; the reason names the type.
             reject(rid, f"provenance lookup failed: {type(e).__name__}", "lineage")
             continue
         if (
@@ -180,6 +190,26 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 provenance if isinstance(provenance, Provenance) else None,
             )
             continue
+        # P1.1 structural temporal scope. A declared-but-unparseable value
+        # is a record-level integrity failure (reject, never default); an
+        # absent/blank value stays an honest unknown surfaced by the run
+        # report's uncertainty flags.
+        temporal = None
+        if temporal_of is not None:
+            try:
+                temporal = temporal_of(row)
+            except ValueError as e:
+                reject(rid, str(e), "temporal", provenance)
+                continue
+            except Exception as e:  # noqa: BLE001 - unexpected hook failure:
+                # reject the record, keep the batch; the reason names the type.
+                reject(
+                    rid,
+                    f"unexpected {type(e).__name__}: {str(e)[:200]}",
+                    "temporal",
+                    provenance,
+                )
+                continue
         try:
             out = plan.execute(row)
         except ConversionUngecognizable as e:
@@ -187,7 +217,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
             continue
         except CompilationError:
             raise  # a defective plan is not a bad record — fail the run loudly
-        except Exception as e:  # unexpected data shape: reject the record, keep the batch
+        except Exception as e:  # noqa: BLE001 - unexpected data shape: reject
+            # the record, keep the batch; the reason names the type.
             reject(
                 rid,
                 f"unexpected {type(e).__name__}: {str(e)[:200]}",
@@ -196,7 +227,10 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
             )
             continue
         try:
-            assertion = assertion_from_plan_output(plan, out, provenance, mapping)
+            assertion = assertion_from_plan_output(
+                plan, out, provenance, mapping,
+                temporal=temporal, authority=authority,
+            )
         except LineageError as e:
             reject(rid, str(e), "lineage", provenance)
             continue
@@ -208,6 +242,11 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
     if run.converted + run.rejected != run.total_records:
         raise RuntimeError("run accounting invariant violated: "
                            "converted + rejected != total_records")
+    # P1.1: surface structural temporal coverage and uncertainty in the run
+    # report (previously an orphaned module — assertions always had zero
+    # temporal dimensions and nothing computed coverage/flags).
+    run.temporal_coverage = temporal_coverage(run.assertions)
+    run.temporal_uncertainty = temporal_uncertainty_flags(run.assertions)
     if golden is not None:
         from .golden import run_golden_records
         # With require_golden the same evidence already gated this run
