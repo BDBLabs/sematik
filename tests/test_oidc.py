@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
@@ -306,12 +307,9 @@ def test_revoked_and_expired_session_denied(client, provider, store):
 
 
 def test_cross_tenant_membership_denial(client, provider, store):
-    _, response = complete_login(client, provider, store, requested_tenant="tenant-b")
-    assert response.status_code == 302
-    session = client.get("/api/v1/auth/session")
-    assert session.status_code == 200
-    assert session.json()["tenant_id"] == "tenant-b"
-
+    # The valid-selection half of this flow is covered by
+    # test_requested_tenant_selects_durable_membership; this test pins the
+    # denial: a requested tenant without an active membership fails closed.
     client.cookies.clear()
     query, _ = start_login(client, requested_tenant="tenant-evil")
     denied = do_callback(client, provider, store, query)
@@ -582,3 +580,254 @@ class PreviewProvider:
         return Principal("preview-owner", "sematik-preview", frozenset({"tenant_reader"}),
                          "sematik:preview-owner:v1", "expiring-preview-key", self.expires,
                          origin=Origin.EXTERNAL)
+
+
+# ---------------------------------------------------------------------------
+# Cross-model review follow-up coverage (Flint v1.1 findings F1-F10)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_issuer", [
+    "https://idp.example#",
+    "https://idp.example?",
+    "https://idp.example/#",
+])
+def test_issuer_config_rejects_bare_trailing_query_or_fragment(monkeypatch, bad_issuer):
+    oidc_env(monkeypatch)
+    monkeypatch.setenv("SEMATIK_OIDC_ISSUER", bad_issuer)
+    with pytest.raises(OIDCConfigError):
+        load_oidc_config()
+
+
+def test_endpoint_env_with_query_is_rejected(monkeypatch):
+    oidc_env(monkeypatch)
+    monkeypatch.setenv("SEMATIK_OIDC_DISCOVERY", "false")
+    monkeypatch.setenv("SEMATIK_OIDC_TOKEN_URL", "https://idp.example/token")
+    monkeypatch.setenv("SEMATIK_OIDC_JWKS_URL", "https://idp.example/jwks")
+    monkeypatch.setenv("SEMATIK_OIDC_AUTHORIZATION_URL", "https://idp.example/authorize?x=1")
+    with pytest.raises(OIDCConfigError):
+        load_oidc_config()
+    # Clean endpoint URLs are accepted (positive control).
+    monkeypatch.setenv("SEMATIK_OIDC_AUTHORIZATION_URL", "https://idp.example/authorize")
+    config = load_oidc_config()
+    assert config.authorization_endpoint == "https://idp.example/authorize"
+
+
+def test_callback_state_store_failure_returns_503(client, provider, store, monkeypatch):
+    query, _ = start_login(client)
+    state = query["state"][0]
+
+    def broken(**_kwargs):
+        raise RuntimeError("state store down")
+
+    monkeypatch.setattr(store, "consume_oidc_state", broken)
+    code = provider.issue_code(query["nonce"][0], verifier_for(store, state))
+    response = client.get(
+        "/api/v1/auth/callback", params={"code": code, "state": state},
+        follow_redirects=False,
+    )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+
+def test_callback_membership_store_failure_returns_503(client, provider, store, monkeypatch):
+    def broken(**_kwargs):
+        raise RuntimeError("membership store down")
+
+    monkeypatch.setattr(store, "get_active_memberships", broken)
+    response = do_callback(client, provider, store, start_login(client)[0])
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+
+
+def test_login_rejects_empty_requested_tenant(client):
+    response = client.get("/api/v1/auth/login?requested_tenant=", follow_redirects=False)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "requested_tenant must not be empty"}
+
+
+def test_callback_empty_stored_tenant_hint_fails_closed(client, provider, store):
+    query, _ = start_login(client)
+    state = query["state"][0]
+    with store.connection() as conn:
+        conn.execute(
+            "UPDATE sematik_oidc_states_v1 SET requested_tenant = '' WHERE state_hash = ?",
+            (hash_token(state),),
+        )
+    response = do_callback(client, provider, store, query)
+    assert response.status_code == 403
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+
+def test_failed_callback_clears_state_cookie(client, provider, store):
+    # start_login binds the state cookie in the client jar; the tampered
+    # state parameter below then fails the cookie binding check.
+    start_login(client)
+    response = client.get(
+        "/api/v1/auth/callback",
+        params={"code": "x", "state": "y" * 64},
+        follow_redirects=False,
+    )
+    assert response.status_code == 401
+    set_cookies = response.headers.get_list("set-cookie")
+    assert any(
+        "sematik_oidc_state" in cookie and "Max-Age=0" in cookie
+        for cookie in set_cookies
+    ), set_cookies
+
+
+def test_logout_when_revoke_not_applied_returns_503(client, provider, store, monkeypatch):
+    complete_login(client, provider, store)
+    csrf = client.cookies.get(CSRF_COOKIE)
+
+    def not_revoked(**_kwargs):
+        return False
+
+    monkeypatch.setattr(store, "revoke_session", not_revoked)
+    response = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+    # The session was not revoked, so it must still work.
+    assert client.get("/api/v1/auth/session").status_code == 200
+
+
+def test_logout_without_session_is_idempotent(client):
+    response = client.post("/api/v1/auth/logout")
+    assert response.status_code == 204
+
+
+def test_consume_state_expired_by_database_clock(client, store):
+    store.save_oidc_state(
+        state="expired-state", nonce="nonce-x", code_verifier="verifier-x",
+        requested_tenant=None, redirect_uri="http://localhost:8000/api/v1/auth/callback",
+        expires_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+    assert store.consume_oidc_state(state="expired-state") is None
+    # A freshly saved state is consumable, and the injected `now` pre-check
+    # still honours an explicitly future clock for testability.
+    store.save_oidc_state(
+        state="fresh-state", nonce="nonce-y", code_verifier="verifier-y",
+        requested_tenant=None, redirect_uri="http://localhost:8000/api/v1/auth/callback",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    # An injected future clock fails the pre-check without consuming the row.
+    assert store.consume_oidc_state(
+        state="fresh-state", now=datetime.now(UTC) + timedelta(days=1)
+    ) is None
+    # A valid clock consumes exactly once; the conditional UPDATE is the barrier.
+    record = store.consume_oidc_state(state="fresh-state")
+    assert record is not None and record.nonce == "nonce-y"
+    assert store.consume_oidc_state(state="fresh-state") is None
+
+
+def test_concurrent_state_consumption_allows_exactly_one(store):
+    store.save_oidc_state(
+        state="race-state", nonce="nonce-r", code_verifier="verifier-r",
+        requested_tenant=None, redirect_uri="http://localhost:8000/api/v1/auth/callback",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    results: list = []
+    barrier = threading.Barrier(2)
+
+    def consume():
+        barrier.wait()
+        results.append(store.consume_oidc_state(state="race-state"))
+
+    threads = [threading.Thread(target=consume) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sum(1 for result in results if result is not None) == 1
+    assert sum(1 for result in results if result is None) == 1
+
+
+def test_protected_route_session_store_failure_returns_503(client, provider, store, monkeypatch):
+    complete_login(client, provider, store)
+
+    def broken(**_kwargs):
+        raise RuntimeError("session store down")
+
+    monkeypatch.setattr(store, "get_session", broken)
+    response = client.get("/protected")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "authentication unavailable"}
+
+
+def _custom_token(provider, nonce, *, exp_delta=timedelta(minutes=5),
+                  nbf_delta=timedelta(seconds=-1), extra_claims=None,
+                  algorithm="RS256", key=None, headers=None):
+    now = datetime.now(UTC)
+    claims = {
+        "iss": ISSUER, "aud": AUDIENCE, "sub": "subject-1",
+        "exp": now + exp_delta, "iat": now, "nbf": now + nbf_delta,
+        "nonce": nonce,
+    }
+    if extra_claims:
+        claims.update(extra_claims)
+    return jwt.encode(
+        claims,
+        key if key is not None else provider.key,
+        algorithm=algorithm,
+        headers=headers if headers is not None else {"kid": "synthetic-key"},
+    )
+
+
+@pytest.mark.parametrize("mode", [
+    "expired_exp", "future_nbf", "alg_confusion", "unknown_kid", "wrong_azp_single_aud",
+])
+def test_invalid_id_token_variants_denied(client, provider, store, mode):
+    query, _ = start_login(client)
+    state = query["state"][0]
+    nonce = query["nonce"][0]
+    code = provider.issue_code(nonce, verifier_for(store, state))
+    if mode == "expired_exp":
+        provider.token_override = _custom_token(
+            provider, nonce, exp_delta=timedelta(minutes=-5)
+        )
+    elif mode == "future_nbf":
+        provider.token_override = _custom_token(
+            provider, nonce, nbf_delta=timedelta(minutes=5)
+        )
+    elif mode == "alg_confusion":
+        # Algorithm-confusion probe: an HS256-signed token presented to an
+        # RS256-only verifier. (Modern PyJWT refuses PEM/DER asymmetric keys
+        # as HMAC secrets, so the probe uses a plain secret; the decoder-side
+        # allowlist is what must reject the token either way.)
+        provider.token_override = _custom_token(
+            provider, nonce, algorithm="HS256",
+            key=b"algorithm-confusion-probe-secret-key-32b",
+        )
+    elif mode == "unknown_kid":
+        provider.token_override = _custom_token(
+            provider, nonce, headers={"kid": "unknown-key"}
+        )
+    else:
+        provider.token_override = _custom_token(
+            provider, nonce, extra_claims={"azp": "other-client"}
+        )
+    response = client.get(
+        "/api/v1/auth/callback", params={"code": code, "state": state},
+        follow_redirects=False,
+    )
+    assert response.status_code == 401
+    assert client.get("/api/v1/auth/session").status_code == 401
+
+
+def test_active_memberships_are_deterministically_ordered(client, store):
+    for tenant in ("tenant-c", "tenant-a", "tenant-b"):
+        store.upsert_membership(
+            issuer=ISSUER, subject="subject-order", tenant_id=tenant,
+            roles=["tenant_reader"], active=True, assigned_by="operator",
+        )
+    rows = store.get_active_memberships(issuer=ISSUER, subject="subject-order")
+    assert [row["tenant_id"] for row in rows] == ["tenant-a", "tenant-b", "tenant-c"]
+
+
+def test_requested_tenant_selects_durable_membership(client, provider, store):
+    _, response = complete_login(client, provider, store, requested_tenant="tenant-b")
+    assert response.status_code == 302
+    session = client.get("/api/v1/auth/session")
+    assert session.status_code == 200
+    assert session.json()["tenant_id"] == "tenant-b"

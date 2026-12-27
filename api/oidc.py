@@ -89,6 +89,12 @@ def _split_http_url(value: str):
 
 
 def _valid_issuer_url(value: str) -> bool:
+    # urlsplit treats a bare trailing "?" or "#" as an empty query/fragment,
+    # so reject both characters at the raw-string level. Issuers may carry a
+    # path (e.g. https://idp.example/tenant1); query/fragment smuggling is
+    # the only structural rejection beyond https.
+    if "?" in value or "#" in value:
+        return False
     parsed = _split_http_url(value)
     return (
         parsed is not None
@@ -99,6 +105,12 @@ def _valid_issuer_url(value: str) -> bool:
 
 
 def _valid_endpoint_url(value: str) -> bool:
+    # Endpoint metadata must not carry a query: build_authorization_url
+    # appends "?state=..." and a pre-existing query would corrupt the URL.
+    # Loopback http is allowed for local development and tests even when
+    # SEMATIK_ENV=production; every non-loopback endpoint must be https.
+    if "?" in value:
+        return False
     parsed = _split_http_url(value)
     if parsed is None or parsed.fragment:
         return False
@@ -271,6 +283,10 @@ class OIDCClient:
             raise ValueError("id_token subject missing")
         aud = claims.get("aud")
         azp = claims.get("azp")
+        # Policy choice (stricter than the OIDC core requirement): any
+        # presented azp must identify this client, even for single-audience
+        # tokens. The multi-audience check is subsumed by this one but kept
+        # to make the core-protocol requirement explicit.
         if isinstance(aud, list) and len(aud) > 1 and azp != self.config.client_id:
             raise ValueError("id_token azp mismatch")
         if azp is not None and azp != self.config.client_id:

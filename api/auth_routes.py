@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from api.oidc import (
@@ -140,6 +140,12 @@ def login(
 ):
     if store is None:
         raise HTTPException(503, "authentication unavailable")
+    if requested_tenant is not None and not requested_tenant.strip():
+        # An explicitly empty hint is malformed input, not "absent": reject
+        # it instead of silently falling back to the first membership.
+        _audit(store, request=request, event_type="login", outcome="deny",
+               detail="empty_requested_tenant")
+        raise HTTPException(400, "requested_tenant must not be empty")
     try:
         config = load_oidc_config()
         redirect_uri = _redirect_uri(request)
@@ -204,6 +210,28 @@ def callback(
     error: str | None = Query(default=None, max_length=200),
     store: Annotated[AuthStore | None, Depends(get_auth_store)] = None,
 ):
+    try:
+        return _callback(request=request, code=code, state=state, error=error, store=store)
+    except HTTPException as exc:
+        # Clear the state cookie on every failure path. The server-side state
+        # is single-use regardless, but the browser must not retain a stale
+        # binding cookie up to its max_age after a failed callback.
+        response = JSONResponse(
+            {"detail": exc.detail},
+            status_code=exc.status_code,
+            headers=exc.headers,
+        )
+        response.delete_cookie(STATE_COOKIE, path=STATE_COOKIE_PATH)
+        return response
+
+
+def _callback(
+    request: Request,
+    code: str | None,
+    state: str | None,
+    error: str | None,
+    store: AuthStore | None,
+) -> Response:
     if store is None:
         raise HTTPException(503, "authentication unavailable")
     if error or not code or not state:
@@ -224,8 +252,10 @@ def callback(
         raise HTTPException(401, "authentication failed")
     try:
         oidc_state = store.consume_oidc_state(state=state)
-    except Exception:  # noqa: BLE001
-        oidc_state = None
+    except Exception:  # noqa: BLE001 - a storage outage must not look like invalid state
+        _audit(store, request=request, event_type="callback", outcome="deny",
+               detail="state_store_unavailable")
+        raise HTTPException(503, "authentication unavailable") from None
     if oidc_state is None:
         _audit(store, request=request, event_type="callback", outcome="deny", detail="invalid_state")
         raise HTTPException(401, "authentication failed")
@@ -241,15 +271,22 @@ def callback(
         raise HTTPException(401, "authentication failed")
     if _subject_rate_limited(store, issuer=identity.issuer, subject=identity.subject, request=request):
         raise HTTPException(429, "too many requests")
-    memberships = store.get_active_memberships(issuer=identity.issuer, subject=identity.subject)
+    try:
+        memberships = store.get_active_memberships(issuer=identity.issuer, subject=identity.subject)
+    except Exception:  # noqa: BLE001 - a storage outage must not escape as 500
+        _audit(store, request=request, event_type="callback", outcome="deny",
+               issuer=identity.issuer, subject=identity.subject,
+               detail="membership_store_unavailable")
+        raise HTTPException(503, "authentication unavailable") from None
     if not memberships:
         _audit(store, request=request, event_type="callback", outcome="deny", issuer=identity.issuer,
                subject=identity.subject, detail="no_active_membership")
         raise HTTPException(403, "access denied")
     # Server-controlled mapping. Only durable memberships can choose tenant/roles;
     # requested_tenant is a lookup hint that must match one of the caller's
-    # active memberships, otherwise login fails closed.
-    if oidc_state.requested_tenant:
+    # active memberships, otherwise login fails closed. An empty stored hint
+    # (legacy rows) can never match a membership and fails closed too.
+    if oidc_state.requested_tenant is not None:
         membership = next(
             (m for m in memberships if m["tenant_id"] == oidc_state.requested_tenant),
             None,
@@ -377,7 +414,7 @@ def logout(
                    tenant_id=record.tenant_id if record else None)
             raise HTTPException(403, "access denied")
         try:
-            store.revoke_session(
+            revoked = store.revoke_session(
                 session_token=session_token,
                 tenant_id=record.tenant_id if record else None,
             )
@@ -385,10 +422,23 @@ def logout(
             _audit(store, request=request, event_type="logout", outcome="deny",
                    detail="logout_revoke_failed", tenant_id=record.tenant_id if record else None)
             raise HTTPException(503, "authentication unavailable") from None
+        if not revoked:
+            # The row was concurrently revoked or vanished between lookup and
+            # revoke; do not claim a successful logout the store did not apply.
+            _audit(store, request=request, event_type="logout", outcome="deny",
+                   detail="logout_revoke_not_applied",
+                   tenant_id=record.tenant_id if record else None)
+            raise HTTPException(503, "authentication unavailable") from None
         _audit(store, request=request, event_type="logout", outcome="allow",
                issuer=record.issuer if record else None,
                subject=record.subject if record else None,
                tenant_id=record.tenant_id if record else None)
+    else:
+        # Idempotent logout: without a session cookie there is no server-side
+        # state to revoke and no CSRF-protected mutation to forge. Audited so
+        # the no-op is explicit rather than silent.
+        _audit(store, request=request, event_type="logout", outcome="allow",
+               detail="no_session")
     response = Response(status_code=204)
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(CSRF_COOKIE, path="/")

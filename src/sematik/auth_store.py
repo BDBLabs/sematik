@@ -485,12 +485,26 @@ class AuthStore:
             )
             if record.used_at is not None or record.expires_at <= now:
                 return None
+            # The conditional UPDATE is the single-use barrier. The expiry
+            # predicate runs against the database clock inside the same
+            # statement, so a state cannot pass the Python-side check above
+            # and then expire before consumption. Second-granularity
+            # truncation on SQLite expires states early (fail-closed), never
+            # late; PENDING_TTL makes the loss immaterial.
+            if self.postgres_dsn:
+                expiry_predicate = "expires_at::timestamptz > now()"
+            else:
+                expiry_predicate = (
+                    "CAST(strftime('%s', expires_at) AS INTEGER) "
+                    "> CAST(strftime('%s', 'now') AS INTEGER)"
+                )
             result = self._execute(
                 conn,
-                f"UPDATE {STATE_TABLE} SET used_at = ? WHERE state_hash = ? AND used_at IS NULL",
+                f"""UPDATE {STATE_TABLE} SET used_at = ?
+                    WHERE state_hash = ? AND used_at IS NULL
+                    AND {expiry_predicate}""",
                 (_iso(now), state_hash),
             )
-            # The conditional UPDATE is the single-use barrier.
             if result.rowcount != 1:
                 return None
             return record
