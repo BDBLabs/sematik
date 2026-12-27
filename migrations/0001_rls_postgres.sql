@@ -23,8 +23,13 @@ CREATE TABLE IF NOT EXISTS sematik_control_events_v1 (
   recorded_at DOUBLE PRECISION NOT NULL,
   seq BIGINT NOT NULL,
   PRIMARY KEY (tenant_id, id),
-  UNIQUE (tenant_id, subject, seq)
+  -- seq is allocated per tenant (MAX(seq)+1 under a per-tenant advisory
+  -- lock); enforce uniqueness per tenant, not per subject, so concurrent
+  -- appends can never duplicate a tenant-wide sequence number.
+  UNIQUE (tenant_id, seq)
 );
+-- Chain-head and subject lookups filter on (tenant_id, subject) ordered by
+-- seq; the (tenant_id, seq) uniqueness constraint does not cover subject.
 CREATE INDEX IF NOT EXISTS idx_sematik_control_subject
   ON sematik_control_events_v1 (tenant_id, subject, seq);
 REVOKE UPDATE, DELETE ON sematik_control_events_v1 FROM PUBLIC;

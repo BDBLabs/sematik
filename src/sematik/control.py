@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import secrets
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -340,40 +340,49 @@ class PostgresControlStore:
 
     def initialize(self):
         """Schema creation is migration-owned; this method performs no DDL."""
-        return None
+        return
 
     def append(self, event: ControlEvent, *, tenant_id: str, issuer: str, actor_id: str) -> str:
         if not all(isinstance(value, str) and value for value in (tenant_id, issuer, actor_id)):
             raise ValueError("tenant_id, issuer, and actor_id are required")
+        if event.actor != actor_id:
+            raise ValueError("Control event actor does not match authenticated actor")
         conn = self.connection(tenant_id)
         try:
-            with conn:
-                with conn.transaction():
-                    row = conn.execute(
-                        "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM sematik_control_events_v1 "
-                        "WHERE tenant_id = %s",
-                        (tenant_id,),
-                    ).fetchone()
-                    seq = int(row["next_seq"])
-                    previous = conn.execute(
-                        "SELECT id FROM sematik_control_events_v1 "
-                        "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
-                        (tenant_id, event.subject),
-                    ).fetchone()
-                    expected_prev = previous["id"] if previous else None
-                    if event.prev not in (None, "", expected_prev):
-                        raise ValueError("Control event prev does not match the subject chain")
-                    if event.prev in (None, ""):
-                        object.__setattr__(event, "prev", expected_prev)
-                    event_id = event.id()
-                    conn.execute(
-                        "INSERT INTO sematik_control_events_v1 "
-                        "(tenant_id, issuer, actor_id, id, kind, subject, actor, payload, prev, recorded_at, seq) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                        (tenant_id, issuer, actor_id, event_id, event.kind.value,
-                         event.subject, event.actor, json.dumps(event.payload), event.prev,
-                         event.recorded_at, seq),
-                    )
+            with conn, conn.transaction():
+                # Serialize per-tenant seq allocation and chain-head reads.
+                # Without this lock, concurrent appends can compute the same
+                # MAX(seq)+1 (duplicate seq, even across subjects) or read a
+                # stale chain head and fork the per-subject prev chain.
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(('x' || substr(md5(%s), 1, 16))::bit(64)::bigint)",
+                    (tenant_id,),
+                )
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM sematik_control_events_v1 "
+                    "WHERE tenant_id = %s",
+                    (tenant_id,),
+                ).fetchone()
+                seq = int(row["next_seq"])
+                previous = conn.execute(
+                    "SELECT id FROM sematik_control_events_v1 "
+                    "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
+                    (tenant_id, event.subject),
+                ).fetchone()
+                expected_prev = previous["id"] if previous else None
+                if event.prev not in (None, "", expected_prev):
+                    raise ValueError("Control event prev does not match the subject chain")
+                if event.prev in (None, ""):
+                    object.__setattr__(event, "prev", expected_prev)
+                event_id = event.id()
+                conn.execute(
+                    "INSERT INTO sematik_control_events_v1 "
+                    "(tenant_id, issuer, actor_id, id, kind, subject, actor, payload, prev, recorded_at, seq) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (tenant_id, issuer, actor_id, event_id, event.kind.value,
+                     event.subject, event.actor, json.dumps(event.payload), event.prev,
+                     event.recorded_at, seq),
+                )
             return event_id
         finally:
             conn.close()
@@ -567,20 +576,30 @@ def verify_approval(store: ControlStore, approval_id: str,
                     cited_evidence_ids.add(cited)
     for eid in event.evidence_ids:
         evidence = store.get(eid) if eid else None
-        if evidence is not None and evidence.kind == EventKind.EVIDENCE_ATTACHED:
-            if str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS":
-                if eid not in cited_evidence_ids:
-                    problems.append(f"contradicting evidence {eid} is not cited by a resolved question")
+        if (
+            evidence is not None
+            and evidence.kind == EventKind.EVIDENCE_ATTACHED
+            and str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS"
+            and eid not in cited_evidence_ids
+        ):
+            problems.append(
+                f"contradicting evidence {eid} is not cited by a resolved question"
+            )
 
     # Discover all contradicting evidence for this mapping, including evidence
     # omitted from the approval's evidence_ids list.
     for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
         for eid in store.resolve_subject(subject_id):
             evidence = store.get(eid)
-            if evidence is not None and evidence.kind == EventKind.EVIDENCE_ATTACHED:
-                if str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS":
-                    if eid not in cited_evidence_ids:
-                        problems.append(f"contradicting evidence {eid} is not cited by a resolved question")
+            if (
+                evidence is not None
+                and evidence.kind == EventKind.EVIDENCE_ATTACHED
+                and str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS"
+                and eid not in cited_evidence_ids
+            ):
+                problems.append(
+                    f"contradicting evidence {eid} is not cited by a resolved question"
+                )
 
     # Every raised question touching the artifact must have a resolution for
     # the same question identity and artifact.

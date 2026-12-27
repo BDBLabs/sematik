@@ -9,7 +9,6 @@ Run locally:  uvicorn api.main:app --reload --port 8000
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -319,10 +318,11 @@ def _database_ready() -> bool:
 
 
 def _configured_control_store():
-    """Return a durable Control store only for configured PostgreSQL.
+    """Return a durable Control store when PostgreSQL is configured.
 
-    Governance is unavailable unless the project database is PostgreSQL and
-    the tenant-scoped control table/migration is installed.
+    The DSN's presence proves configuration only: reachability and the
+    tenant-scoped control table are verified lazily by store operations.
+    Governed routes translate store failures into fail-closed 503 responses.
     """
     dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
     if not dsn:
@@ -465,9 +465,14 @@ def compile(request: Request,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     from sematik.control import ScopedControlStore, verify_approval
     scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    token, problems = verify_approval(
-        scoped, approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
-    )
+    try:
+        token, problems = verify_approval(
+            scoped, approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:
@@ -520,17 +525,24 @@ def compile_sql(request: Request,
     m = _to_mapping(mapping)
     sql_steps = [_to_step(s) for s in steps]
     try:
-        sql = compile_mapping_to_sql(m, sql_steps, source_table=source_table,
-                                     dialect=dialect, demo=True)
+        # Validate the lowering before any store access so unsupported
+        # operations fail with 400 regardless of approval state; the governed
+        # SQL below is recompiled with the verified approval token.
+        compile_mapping_to_sql(m, sql_steps, source_table=source_table,
+                               dialect=dialect, demo=True)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     from sematik.control import ScopedControlStore, verify_approval
     scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    plan = compile_mapping(m, sql_steps, demo=True)
     sql_digest = sql_plan_digest(m, sql_steps, source_table=source_table, dialect=dialect)
-    token, problems = verify_approval(
-        scoped, approval_id, m.digest(), sql_digest, artifact=m.source_artifact,
-    )
+    try:
+        token, problems = verify_approval(
+            scoped, approval_id, m.digest(), sql_digest, artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:
@@ -599,9 +611,14 @@ def execute(request: Request,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     from sematik.control import ScopedControlStore, verify_approval
     scoped = ScopedControlStore(store, tenant_id=principal.tenant_id)
-    token, problems = verify_approval(
-        scoped, payload.approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
-    )
+    try:
+        token, problems = verify_approval(
+            scoped, payload.approval_id, m.digest(), plan.digest(), artifact=m.source_artifact,
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - storage failures fail closed
+        raise HTTPException(status_code=503, detail="control store unavailable") from None
     if token is None:
         raise HTTPException(status_code=403, detail="; ".join(problems))
     try:

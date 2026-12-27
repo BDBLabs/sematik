@@ -183,6 +183,40 @@ def test_governed_execute_requires_approval_id(rows):
     assert "approval_id" in r.json()["detail"]
 
 
+def test_governed_routes_fail_closed_when_store_unreachable(monkeypatch):
+    # A configured but unusable store must fail closed with 503, not 500.
+    monkeypatch.setenv(
+        "SEMATIK_PROJECT_DATABASE_URL",
+        "postgresql://nobody:nobody@127.0.0.1:1/unreachable",
+    )
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    copy_steps = [step for step in steps if step["op"] == "copy"]
+    approval_id = "a" * 64
+
+    # compile/compile-sql bind approval_id from the query on this branch;
+    # execute binds it from the ExecutionPayload body.
+    r = client.post(f"/api/v1/compile?approval_id={approval_id}", json={
+        "mapping": m, "steps": copy_steps,
+    })
+    assert r.status_code == 503
+    assert r.json()["detail"] == "control store unavailable"
+
+    r = client.post(f"/api/v1/compile-sql?approval_id={approval_id}", json={
+        "mapping": m, "steps": copy_steps, "source_table": "legacy_parcel",
+        "dialect": "postgres",
+    })
+    assert r.status_code == 503
+    assert r.json()["detail"] == "control store unavailable"
+
+    r = client.post("/api/v1/execute", json={
+        "mapping": m, "steps": copy_steps,
+        "rows": [{"_id": "r1", "APN": "001-002"}], "approval_id": approval_id,
+    })
+    assert r.status_code == 503
+    assert r.json()["detail"] == "control store unavailable"
+
+
 def test_compile_python_plan():
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()

@@ -51,9 +51,10 @@ def store(tmp_path: Path) -> SQLiteControlStore:
 
 
 def test_forged_marker_object_refused():
+    from helpers import approved_mapping
+
     from sematik.approval import VerifiedApproval
     from sematik.compiler import CompilationError, PlanStep, compile_mapping
-    from helpers import approved_mapping
 
     forged = object.__new__(VerifiedApproval)
     for name, value in (
@@ -70,19 +71,20 @@ def test_forged_marker_object_refused():
 
 
 def test_verifier_capability_is_not_exposed():
-    import sematik.approval as approval
+    from sematik import approval
 
     assert not hasattr(approval, "_VERIFIER_CAPABILITY")
 
 
 def test_public_token_registration_refused():
-    import sematik.approval as approval
+    from sematik import approval
 
     assert not hasattr(approval, "register_issued_token")
 
 
 def test_copied_verified_nonce_is_not_accepted(store: SQLiteControlStore):
     from helpers import approved_mapping
+
     from sematik.approval import VerifiedApproval
     from sematik.compiler import CompilationError, PlanStep, compile_mapping
 
@@ -299,7 +301,7 @@ def test_resolved_question_identity_closes_raised_question(store: SQLiteControlS
 
 
 def test_omitted_contradiction_evidence_refused(store: SQLiteControlStore):
-    contradiction = _evidence(store, stance="CONTRADICTS", artifact="parcel")
+    _evidence(store, stance="CONTRADICTS", artifact="parcel")
     question = _question(store)
     golden = _golden(store, "plan-a")
     approval = MappingApproved.create(mapping_digest="map-a", plan_digest="plan-a", golden_run_id=golden, evidence_ids=(question,), resolved_question_ids=(question,), actor="a")
@@ -359,3 +361,30 @@ def test_unresolved_contradiction_refused(store: SQLiteControlStore):
     token, problems = verify_approval(store, approval_id, "map-a", "plan-a", artifact="parcel")
     assert token is None
     assert any("contradict" in problem.lower() for problem in problems)
+
+
+def test_sqlite_prev_chain_autofill_and_ordering(store: SQLiteControlStore):
+    first = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 1}))
+    second = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 2}))
+    third = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 3}))
+    assert store.get(first).prev is None
+    assert store.get(second).prev == first
+    assert store.get(third).prev == second
+    assert store.resolve_subject("mapping:map-a") == [first, second, third]
+
+
+def test_sqlite_wrong_prev_refused(store: SQLiteControlStore):
+    store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 1}))
+    forged = ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 2})
+    object.__setattr__(forged, "prev", "f" * 64)
+    with pytest.raises(ValueError, match="prev does not match the subject chain"):
+        store.append(forged)
+
+
+def test_sqlite_cross_subject_chains_are_independent(store: SQLiteControlStore):
+    first_a = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 1}))
+    first_b = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-b", "a", {"n": 1}))
+    second_a = store.append(ControlEvent(EventKind.EVIDENCE_ATTACHED, "mapping:map-a", "a", {"n": 2}))
+    assert store.get(second_a).prev == first_a
+    assert store.get(first_b).prev is None
+    assert store.resolve_subject("mapping:map-b") == [first_b]
