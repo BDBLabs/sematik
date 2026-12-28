@@ -30,4 +30,4 @@ supersede by adding a new one.
 - ADR-0021: Authorized verification of protected previews [Accepted]
 - ADR-0022: Verified approval issuance, SQL binding, and demo boundary [Accepted]
 - ADR-0023: Control API and governed approval lifecycle [Proposed — implementation note]
-- ADR-0024: Identity resolution contract [Proposed — contract first; open decisions D1–D7 await owner approval]
+- ADR-0024: Identity resolution contract [Proposed — revision 2; D1–D7 resolved per owner direction, implementation awaits owner review]
