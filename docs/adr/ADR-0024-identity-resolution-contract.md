@@ -822,6 +822,14 @@ re-review.
   surface, not silently adopt. Unrecognized lifecycle states (outside
   `active|retired|unknown`) fail closed as `IdentityRegistryError` (NEW-2).
 
+  The same no-op path also bypasses the NEW-2 unrecognized-state fail-closed
+  (final confirmation review, NOTE-1): the target's lifecycle state is not
+  read at all on the no-op branch. This is a documented residual under the
+  same revisit gate — a stale projection cannot reliably resolve the target
+  either, so validating there would trade a safe false acceptance (the
+  committed decision is the authority) for false rejections. The revisit
+  decision covers both aspects together.
+
 ## Consequences
 
 - Identity decisions become durable, tenant- and namespace-scoped,
