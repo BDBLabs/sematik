@@ -204,6 +204,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         # other registry/infrastructure failure aborts the run (governed
         # execution never proceeds without durable identity recording).
         identity = None
+        identity_detail = None
         if identity_registry is not None:
             try:
                 identity = identity_registry.register_source(
@@ -215,11 +216,11 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 reject(rid, f"identity conflict: {str(exc)[:200]}",
                        "identity", provenance)
                 continue
-            if identity.created:
-                identity_registered += 1
-            else:
-                identity_resolved += 1
-            run.identity_details.append({
+            # Buffered until the record actually converts (§9: identity
+            # reporting is per converted record). A record rejected after
+            # the identity step keeps its ledger decision in the
+            # authoritative log but does not inflate the run report.
+            identity_detail = {
                 "record_id": rid,
                 "source_namespace": source_namespace,
                 "source_system": provenance.source_system,
@@ -230,7 +231,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 "strategy": identity.strategy,
                 "decision_event_id": identity.decision_event_id,
                 "created": identity.created,
-            })
+            }
         try:
             out = plan.execute(row)
         except ConversionUngecognizable as e:
@@ -256,6 +257,13 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         except LineageError as e:
             reject(rid, str(e), "lineage", provenance)
             continue
+        # Converted: commit the buffered identity reporting (§9).
+        if identity is not None and identity_detail is not None:
+            if identity.created:
+                identity_registered += 1
+            else:
+                identity_resolved += 1
+            run.identity_details.append(identity_detail)
         run.outputs.append(out)
         run.assertions.append(assertion)
         run.converted += 1

@@ -644,8 +644,10 @@ def test_cross_tenant_isolation(tmp_path: Path):
     assert reg_b.resolve(
         source_namespace=NS, source_system=SYSTEM, source_key=KEY) is None
     assert store_b.events_of_kind(EventKind.IDENTITY_ASSIGNED) == []
-    assert reg_b.relationships_of(
-        canonical_entity_id=resolution.canonical_entity_id) == []
+    # §3.1: a cross-tenant canonical is unknown, not merely forbidden.
+    with pytest.raises(UnknownCanonicalError):
+        reg_b.relationships_of(
+            canonical_entity_id=resolution.canonical_entity_id)
     # Tenant B's own registration is independent.
     resolution_b = reg_b.register_source(
         source_namespace=NS, source_system=SYSTEM, source_key=KEY)
@@ -681,18 +683,30 @@ def test_permitted_namespaces_fail_closed(store):
 
 def test_resolve_never_replays_the_ledger(store):
     registry = DurableIdentityRegistry(store)
-    registry.register_source(
+    registered = registry.register_source(
         source_namespace=NS, source_system=SYSTEM, source_key=KEY)
     store.read_count = 0
-    # Warm lookups touch the projection only — zero store reads.
+    kind_scan_calls = {"n": 0}
+    original_events_of_kind = store.events_of_kind
+
+    def counting_events_of_kind(kind):
+        kind_scan_calls["n"] += 1
+        return original_events_of_kind(kind)
+
+    store.events_of_kind = counting_events_of_kind
+    # resolve() is the projection read interface: zero store reads (§7.3).
     assert registry.resolve(
         source_namespace=NS, source_system=SYSTEM, source_key=KEY) is not None
+    assert store.read_count == 0
+    # register_source on a known source is ledger-verified (F1: the
+    # projection is never trusted) but only through bounded chain reads —
+    # never a full replay: events_of_kind stays rebuild-only (§7.1).
     existing = registry.register_source(
         source_namespace=NS, source_system=SYSTEM, source_key=KEY)
     assert not existing.created
-    assert store.read_count == 0, (
-        f"resolve/register on a known source replayed the ledger "
-        f"({store.read_count} store reads)")
+    assert existing.canonical_entity_id == registered.canonical_entity_id
+    assert kind_scan_calls["n"] == 0, (
+        "register_source replayed the ledger via events_of_kind")
 
 
 def test_infrastructure_failure_aborts_construction(store):
@@ -805,3 +819,211 @@ def test_pg_events_of_kind_is_seq_ordered(control_pg):  # noqa: F811 - pytest fi
     order = [e.seq for e in events]
     assert order == sorted(order)
     assert all(e.seq > 0 for e in events)
+
+
+# ---------------------------------------------------------------------------
+# Review-remediation regressions (Flint v1.1 findings F1/F3/F5/F6, 2026-12-28)
+# ---------------------------------------------------------------------------
+
+
+def test_stale_projection_register_duplicate_returns_ledger_resolution(store):
+    """F1: the projection is never trusted for write decisions — a stale
+    duplicate registration returns the ledger's current resolution, not the
+    superseded projection record."""
+    reg_a = DurableIdentityRegistry(store)
+    reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    reg_b = DurableIdentityRegistry(store)  # projection: X -> C_auto
+    target = reg_a.create_canonical(
+        reason="consolidation", rationale=["governance review"])
+    reg_a.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="deed review", confidence=1.0)
+
+    stale = reg_b.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    assert not stale.created
+    assert stale.canonical_entity_id == target
+    assert stale.strategy == "governed-manual"
+
+
+def test_stale_projection_reassign_to_stale_canonical_conflicts(store):
+    """F1: reassigning to the stale canonical is a governed conflict — never
+    a silent no-op — and the ledger stays untouched."""
+    reg_a = DurableIdentityRegistry(store)
+    initial = reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    reg_b = DurableIdentityRegistry(store)  # premise: X -> initial canonical
+    target = reg_a.create_canonical(
+        reason="consolidation", rationale=["governance review"])
+    reg_a.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="deed review", confidence=1.0)
+
+    with pytest.raises(IdentityConflictError, match="competing"):
+        reg_b.reassign(
+            source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+            target_canonical_id=initial.canonical_entity_id,
+            reason="stale premise", confidence=1.0)
+    assert len(store.events_of_kind(EventKind.IDENTITY_REASSIGNED)) == 1
+    final = DurableIdentityRegistry(store).resolve(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    assert final.canonical_entity_id == target
+
+
+def test_stale_projection_reassign_of_unknown_source_proceeds(store):
+    """F1: an empty/stale projection cannot falsely reject a source the
+    ledger has registered; the fresh in-transaction read is the authority."""
+    reg_b = DurableIdentityRegistry(store)  # empty projection
+    reg_a = DurableIdentityRegistry(store)
+    reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    target = reg_a.create_canonical(reason="r", rationale=["x"])
+
+    moved = reg_b.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="governed", confidence=1.0)
+    assert moved.created
+    assert moved.canonical_entity_id == target
+
+
+def test_competing_reassignments_threaded_fail_loud(tmp_path):
+    """§10.5 (F3): competing governed reassignments under true concurrency —
+    exactly one wins; the loser gets IdentityConflictError, never a silent
+    re-decision."""
+    store = _FakeScopedStore(tmp_path / "compete.sqlite3")
+    reg_a = DurableIdentityRegistry(store)
+    reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    c1 = reg_a.create_canonical(reason="r1", rationale=["x"])
+    c2 = reg_a.create_canonical(reason="r2", rationale=["x"])
+    reg_b = DurableIdentityRegistry(store)  # fresh projection, same premise
+    results: list[Any] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def worker(reg, target):
+        try:
+            barrier.wait()
+            results.append(reg.reassign(
+                source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+                target_canonical_id=target, reason="race", confidence=1.0))
+        except BaseException as exc:  # noqa: BLE001 - collected for assertion
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(reg_a, c1)),
+        threading.Thread(target=worker, args=(reg_b, c2)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    others = [e for e in errors if not isinstance(e, IdentityConflictError)]
+    assert not others, others
+    assert len(results) == 1 and results[0].created
+    assert len(errors) == 1 and isinstance(errors[0], IdentityConflictError)
+    assert len(store.events_of_kind(EventKind.IDENTITY_REASSIGNED)) == 1
+    final = DurableIdentityRegistry(store).resolve(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    assert final.canonical_entity_id == results[0].canonical_entity_id
+    assert final.canonical_entity_id in (c1, c2)
+
+
+def test_same_target_concurrent_reassignment_adopts_idempotently(tmp_path):
+    """§7.2 (F3): concurrent same-target reassignments — one creates, the
+    other adopts idempotently; exactly one ledger event."""
+    store = _FakeScopedStore(tmp_path / "same-target.sqlite3")
+    reg_a = DurableIdentityRegistry(store)
+    reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    target = reg_a.create_canonical(reason="r", rationale=["x"])
+    reg_b = DurableIdentityRegistry(store)
+    results: list[Any] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def worker(reg):
+        try:
+            barrier.wait()
+            results.append(reg.reassign(
+                source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+                target_canonical_id=target, reason="race", confidence=1.0))
+        except BaseException as exc:  # noqa: BLE001 - collected for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(reg_a,)),
+               threading.Thread(target=worker, args=(reg_b,))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert sum(1 for r in results if r.created) == 1
+    assert sum(1 for r in results if not r.created) == 1
+    assert len(store.events_of_kind(EventKind.IDENTITY_REASSIGNED)) == 1
+
+
+def test_namespace_validation_uses_typed_errors(store):
+    """F5: missing/empty/blank/malformed namespaces raise the typed §6
+    taxonomy error, not a raw ValueError."""
+    registry = DurableIdentityRegistry(store)
+    for bad in ("", "   ", "bad\nns", "ten\ant"):
+        with pytest.raises(InvalidTransitionError):
+            registry.register_source(
+                source_namespace=bad, source_system=SYSTEM, source_key=KEY)
+        with pytest.raises(InvalidTransitionError):
+            registry.resolve(
+                source_namespace=bad, source_system=SYSTEM, source_key=KEY)
+
+
+def test_relationships_of_unknown_canonical_raises(store):
+    """F6: an unknown canonical is unknown, not an empty relationship list
+    (§3.1); a known canonical with zero relationships returns []."""
+    registry = DurableIdentityRegistry(store)
+    with pytest.raises(UnknownCanonicalError):
+        registry.relationships_of(canonical_entity_id="cen_" + "e" * 32)
+    cid = registry.create_canonical(reason="r", rationale=["x"])
+    assert registry.relationships_of(canonical_entity_id=cid) == []
+
+
+def test_pg_competing_reassignments_conflict_loudly(control_pg):  # noqa: F811 - pytest fixture injection
+    """§10.5 (F3) on the real store: sorted tenant-scoped advisory locks +
+    in-transaction fresh reads make competing reassignments deterministic —
+    one wins, the other conflicts, one ledger event."""
+    scoped = _pg_scoped(control_pg)
+    reg_a = DurableIdentityRegistry(scoped)
+    reg_a.register_source(
+        source_namespace="pg-race", source_system=SYSTEM, source_key="race-key")
+    c1 = reg_a.create_canonical(reason="r1", rationale=["x"])
+    c2 = reg_a.create_canonical(reason="r2", rationale=["x"])
+    reg_b = DurableIdentityRegistry(_pg_scoped(control_pg))
+    results: list[Any] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def worker(reg, target):
+        try:
+            barrier.wait()
+            results.append(reg.reassign(
+                source_namespace="pg-race", source_system=SYSTEM,
+                source_key="race-key", target_canonical_id=target,
+                reason="race", confidence=1.0))
+        except BaseException as exc:  # noqa: BLE001 - collected for assertion
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(reg_a, c1)),
+        threading.Thread(target=worker, args=(reg_b, c2)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    others = [e for e in errors if not isinstance(e, IdentityConflictError)]
+    assert not others, others
+    assert len(results) == 1 and results[0].created
+    assert len(errors) == 1 and isinstance(errors[0], IdentityConflictError)
+    sid = derive_source_identity_id(
+        control_pg.tenant, "pg-race", SYSTEM, "race-key")
+    assert len(scoped.resolve_subject(f"identity:source:{sid}")) == 2

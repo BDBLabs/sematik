@@ -53,6 +53,17 @@ class TemporalContext:
         return [k for k, v in self.__dict__.items() if v not in (None, "")]
 
 
+# Declared types of the structural temporal dimensions (ADR-0024 §8). The
+# assertion fingerprint fails closed on values whose type does not match the
+# declared dimension type, so a malformed value can never be silently
+# conflated with a canonical one (review F2).
+TEMPORAL_DATE_DIMENSIONS = frozenset({"effective_date", "observation_date"})
+TEMPORAL_DATETIME_DIMENSIONS = frozenset({
+    "transaction_date", "system_recorded_date", "filing_date",
+})
+TEMPORAL_TEXT_DIMENSIONS = frozenset({"period"})
+
+
 @dataclass(frozen=True)
 class Confidence:
     """Decomposable confidence — never a bare number (spec §14).
@@ -133,9 +144,28 @@ class Assertion:
         for dim, value in self.temporal.__dict__.items():
             if value is None or value == "":
                 continue
-            temporal_payload[dim] = (
-                value.isoformat() if isinstance(value, (date, datetime)) else value
-            )
+            # Fail closed on type-mismatched dimensions: a malformed value
+            # must abort manifest computation, never hash as canonical (F2).
+            if dim in TEMPORAL_DATE_DIMENSIONS:
+                if isinstance(value, datetime) or not isinstance(value, date):
+                    raise ValueError(
+                        f"temporal dimension {dim!r} requires a date, "
+                        f"got {type(value).__name__}")
+                temporal_payload[dim] = value.isoformat()
+            elif dim in TEMPORAL_DATETIME_DIMENSIONS:
+                if not isinstance(value, datetime):
+                    raise ValueError(
+                        f"temporal dimension {dim!r} requires a datetime, "
+                        f"got {type(value).__name__}")
+                temporal_payload[dim] = value.isoformat()
+            elif dim in TEMPORAL_TEXT_DIMENSIONS:
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"temporal dimension {dim!r} requires a string, "
+                        f"got {type(value).__name__}")
+                temporal_payload[dim] = value
+            else:
+                raise ValueError(f"unknown temporal dimension {dim!r}")
         payload = json.dumps(
             {"version": "assertion-fingerprint-v2",
              "concept": self.concept, "value": self.value, "units": self.units,

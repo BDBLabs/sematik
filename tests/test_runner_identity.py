@@ -253,3 +253,54 @@ def test_manifest_binds_identity_through_fingerprints():
         source_namespace="default", demo=True,
     )
     assert run_a.manifest_hash() == run_c.manifest_hash()
+
+
+# ---------------------------------------------------------------------------
+# Review-remediation regressions (Flint v1.1 findings F2/F4, 2026-12-28)
+# ---------------------------------------------------------------------------
+
+
+def test_fingerprint_v2_rejects_malformed_temporal_values():
+    """F2: a type-mismatched temporal dimension fails closed; it can never
+    silently hash as its canonical ISO form."""
+    with pytest.raises(ValueError, match="requires a date"):
+        _assertion(
+            temporal=TemporalContext(effective_date="2026-01-15")
+        ).fingerprint()
+    with pytest.raises(ValueError, match="requires a datetime"):
+        _assertion(
+            temporal=TemporalContext(transaction_date=date(2026, 1, 15))
+        ).fingerprint()
+    with pytest.raises(ValueError, match="requires a string"):
+        _assertion(temporal=TemporalContext(period=2026)).fingerprint()
+    # Typed values still hash deterministically.
+    a = _assertion(temporal=TemporalContext(effective_date=date(2026, 1, 15)))
+    b = _assertion(temporal=TemporalContext(effective_date=date(2026, 1, 15)))
+    assert a.fingerprint() == b.fingerprint()
+
+
+def test_execution_rejected_record_has_no_identity_detail():
+    """F4: identity reporting is per converted record (§9); a record rejected
+    after the identity step keeps its ledger decision but does not inflate
+    the run report."""
+    mapping = approved_mapping()
+    plan = compile_mapping(
+        mapping,
+        [PlanStep("derive_sum", {"parts": ["LNDVAL"],
+                                 "to": mapping.target_artifact})],
+        demo=True,
+    )
+    registry = _StubRegistry()
+    run = run_conversion(
+        [{"_id": "r1"}], plan, mapping,  # no LNDVAL: execution rejects
+        source_snapshot="s", domain_pack_version="d", engine_version="e",
+        provenance_of=prov, identity_registry=registry,
+        source_namespace="default", demo=True,
+    )
+    assert run.rejected == 1 and run.converted == 0
+    assert run.exceptions[0].phase == "execution"
+    # The registry was consulted, but the run report stays empty.
+    assert registry.calls
+    assert run.identity_details == []
+    assert run.identity_registered == 0
+    assert run.identity_resolved == 0

@@ -662,9 +662,12 @@ rows marked *(follow-up)* become gates when the merge/split producers land.
     `canonical_identity`; v2 fingerprints differ when canonical identity,
     temporal, or authority differ; manifest determinism holds; the manifest
     digest binds v2 fingerprints.
-12. **No per-resolution replay** — spy store: after warm-up, `resolve()` and
-    `register_source()` on an already-resolved source issue zero store reads;
-    `events_of_kind` used only by `rebuild()`.
+12. **No per-resolution replay** — spy store: after warm-up, `resolve()` on an
+    already-resolved source issues zero store reads; `register_source()` on an
+    already-resolved source issues only bounded chain reads and never a full
+    replay — `events_of_kind` is used exclusively by `rebuild()`. Amended by
+    clarification C1 (review F1): the projection is never trusted for write
+    decisions.
 13. **Governed vs demo & namespace config** — governed run uses the durable
     registry (store failure → 503, no silent in-memory fallback, accounting
     invariant on identity rejections, missing namespace refuses the run);
@@ -739,6 +742,75 @@ the follow-up so semantics cannot be reinterpreted later.
   unconfigured deployments must supply the namespace on every governed
   operation; the registry fails closed on missing, empty, or configuration-
   inconsistent namespaces; no silent fallback.
+
+## 13. Implementation-review clarifications (2026-12-28)
+
+The first independent cross-model review of the implementation (Flint 1.1 Free,
+head `08d3a35`, verdict FINDING — no BLOCKER) surfaced the following boundary
+conditions. Per the owner directive ("resolve these boundary conditions now"),
+each is resolved in code and recorded here; the remediation head requires
+re-review.
+
+- **C1 (review F1, HIGH) — the projection is never trusted for write
+  decisions.** A stale projection must never return a superseded resolution,
+  silently no-op a reassignment, or falsely reject a registered source.
+  `register_source` on an already-committed source adopts through a bounded,
+  validated ledger chain read (append-only stability makes the latest event
+  stable); `reassign` preconditions are ledger-fresh inside the decision
+  transaction. The projection supplies only the caller's *premise*
+  (`expected_from`) for conflict detection — an unknown premise cannot
+  conflict, and a premise contradicted by the ledger raises
+  `IdentityConflictError` (never a silent re-decision). `resolve()` remains
+  the projection-based eventually-consistent *read* interface (§7.3); the
+  §10.12 gate is amended accordingly.
+- **C2 (review F2) — fingerprint temporal canonicalization fails closed.**
+  `assertion-fingerprint-v2` raises on a temporal dimension whose value type
+  does not match the declared dimension type (date / datetime / string per
+  `TemporalContext`); a malformed value can never silently hash as its
+  canonical ISO form.
+- **C3 (review F3) — threaded tier-2 test gates.** Competing reassignments
+  (exactly one winner, loser conflicts; fake + DSN-gated PostgreSQL) and
+  concurrent same-target reassignment (one creates, one adopts idempotently)
+  are now executed with real threads.
+- **C4 (review F4) — identity reporting is per converted record.** Details
+  and counters commit only when the record converts; a record rejected after
+  the identity step keeps its ledger decision in the authoritative log but
+  does not inflate the run report (§9 wording honored).
+- **C5 (review F5) — typed namespace errors.** Registry namespace validation
+  raises the §6 taxonomy (`InvalidTransitionError`) for missing, empty,
+  blank, or malformed namespaces, not a raw `ValueError`.
+- **C6 (review F6) — `relationships_of` on unknown canonicals.** Raises
+  `UnknownCanonicalError`: a canonical unknown to this tenant/projection is
+  unknown, not merely forbidden (§3.1). A known canonical with zero
+  relationships returns `[]`. Reads are projection-based (§7.3).
+- **C7 (review F7) — reassignment lock scope.** `reassign` locks the target
+  canonical and, when the premise is known, its canonical. When merge/split
+  producers land, reassignment must additionally lock the *from* canonical
+  discovered by the fresh read (requires mid-transaction lock acquisition or
+  a two-phase design) — recorded as a follow-up gate, since retirement is
+  impossible until then.
+- **C8 (review F8) — failure-layer clarification.** §9.1 client-input
+  violations (supplied-but-inconsistent/empty/malformed payload namespaces)
+  are HTTP 400 client errors raised before store access; §7.2 registry /
+  server-side violations during governed execution are 503-class. The runner
+  ordering "provenance → identity → temporal → execute" includes the temporal
+  step delivered by PR #80 (a separate, unmerged increment); on this stack
+  the ordering is provenance → identity → execute.
+- **C9 (review F9) — `canonical_created` rationale.** The operation requires
+  a reason and at least one rationale item (validator-enforced); the §4.1
+  matrix covers relationship strategies only.
+- **C10 (found during F1 remediation) — target-validation trust classes.**
+  Canonical validation inside the decision transaction distinguishes three
+  trust classes: (i) *lifecycle/retirement* — ledger-fresh via
+  `canonical_states`; a recorded retirement always rejects. (ii) *existence* —
+  a ledger creation record (canonical-subject event) **or** projection
+  knowledge; projection canonicals are a subset of ledger truth (built from
+  every event at rebuild plus own commits), so staleness can only cause a
+  safe false rejection (retry after rebuild), never a false acceptance — this
+  is what makes auto-minted canonicals (which carry no canonical-subject
+  events) valid targets. (iii) *source resolution* — always ledger-fresh,
+  never projection. The D3 same-target no-op path performs no re-validation:
+  the committed decision referencing the target is itself the authority.
 
 ## Consequences
 

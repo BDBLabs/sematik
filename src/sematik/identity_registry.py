@@ -77,9 +77,14 @@ def _normalize_permitted(permitted: Any) -> frozenset[str] | None:
 
 
 def _validate_namespace(namespace: str, permitted: frozenset[str] | None) -> str:
-    """§9.1 registry-layer enforcement: fail closed on missing/empty/
-    inconsistent namespaces."""
-    _require_component(namespace, "source_namespace")
+    """§9.1 registry-layer enforcement: fail closed on missing/empty/blank/
+    malformed/inconsistent namespaces, typed per the §6 taxonomy (F5)."""
+    try:
+        _require_component(namespace, "source_namespace")
+    except ValueError as exc:
+        raise InvalidTransitionError(str(exc)) from exc
+    if not namespace.strip():
+        raise InvalidTransitionError("source_namespace must not be blank")
     if permitted is not None and namespace not in permitted:
         raise InvalidTransitionError(
             f"namespace {namespace!r} is inconsistent with the configured installation"
@@ -211,7 +216,13 @@ class InMemoryIdentityRegistry:
             raise InvalidTransitionError(
                 "canonical_entity_id must be cen_ + 32 lowercase hex")
         record = self._canonicals.get(canonical_entity_id)
-        return list(record.relationships) if record else []
+        if record is None:
+            # §3.1: a canonical unknown to this tenant/projection is
+            # unknown, not merely forbidden. Reads are projection-based
+            # (§7.3); rebuild refreshes (review F6).
+            raise UnknownCanonicalError(
+                f"canonical {canonical_entity_id} is unknown to this projection")
+        return list(record.relationships)
 
     # -- governed writes ------------------------------------------------------
 
@@ -453,7 +464,13 @@ class DurableIdentityRegistry:
             raise InvalidTransitionError(
                 "canonical_entity_id must be cen_ + 32 lowercase hex")
         record = self._canonicals.get(canonical_entity_id)
-        return list(record.relationships) if record else []
+        if record is None:
+            # §3.1: a canonical unknown to this tenant/projection is
+            # unknown, not merely forbidden. Reads are projection-based
+            # (§7.3); rebuild refreshes (review F6).
+            raise UnknownCanonicalError(
+                f"canonical {canonical_entity_id} is unknown to this projection")
+        return list(record.relationships)
 
     # -- governed writes ---------------------------------------------------------
 
@@ -461,31 +478,41 @@ class DurableIdentityRegistry:
                         source_key: str) -> IdentityResolution:
         """Resolve-or-assign with exactly-once first assignment (§7.2).
 
-        The per-source chain barrier alone cannot enforce exactly-once: the
-        store auto-fills ``prev=None``, so concurrent first assignments would
-        all append and fork the source's identity history. Registration
-        therefore runs inside a decision transaction keyed on the source
-        identity, with an in-transaction fresh re-read: any committed
-        assignment wins and is adopted; only a genuinely unregistered source
-        appends. The chain barrier remains the backstop for generic appends
-        and for concurrent reassignment/association chain races."""
+        The projection is never trusted for write decisions (review F1): a
+        stale projection must not return a superseded resolution. A
+        committed decision on the source chain is append-only-stable and is
+        adopted through a bounded, validated ledger read. A genuinely
+        unregistered source is assigned inside a decision transaction keyed
+        on the source identity with an in-transaction fresh re-read, so
+        concurrent first assignments cannot fork the source's identity
+        history (the store auto-fills ``prev=None``, so the chain barrier
+        alone would not serialize them)."""
         _validate_namespace(source_namespace, self._permitted)
         _require_component(source_system, "source_system")
         _require_component(source_key, "source_key")
         key = (source_namespace, source_system, source_key)
-        existing = self._sources.get(key)
-        if existing is not None:
-            return existing.resolution(created=False)
         sid = derive_source_identity_id(
             self._tenant_id, source_namespace, source_system, source_key)
+        event_ids = self._read(
+            self._store.resolve_subject, f"identity:source:{sid}")
+        if event_ids:
+            # A committed decision already exists; the append-only ledger
+            # makes its latest event stable. Validate and adopt it.
+            winner = self._read(self._store.get, event_ids[-1])
+            if winner is None:
+                raise IdentityRegistryError(
+                    f"concurrent identity assignment for {sid} is unreadable")
+            record = self._adopt(winner, key, sid)
+            self._commit_source(record, winner.id())
+            return record.resolution(created=False)
 
         def work(txn: Any) -> tuple[_SourceRecord, bool]:
             fresh = txn.source_resolution(sid)
             if fresh is not None:
-                # A committed assignment already exists; adopt it. The
-                # ledger is append-only and every row was validated at
-                # append (self-check) and again at rebuild; the fresh read
-                # trusts it accordingly (§2: the ledger is authoritative).
+                # A concurrent registration committed between our chain read
+                # and this transaction; adopt the winner. The ledger is
+                # append-only and every row was validated at append
+                # (self-check) and again at rebuild (§2: it is authoritative).
                 return self._adopt_from_fresh(fresh, key, sid), False
             record = _SourceRecord(
                 sid=sid, namespace=source_namespace, system=source_system,
@@ -521,10 +548,7 @@ class DurableIdentityRegistry:
         key = (source_namespace, source_system, source_key)
 
         def work(txn: Any) -> tuple[_SourceRecord, bool]:
-            states = txn.canonical_states([target_canonical_id])
-            if states.get(target_canonical_id) != "active":
-                raise UnknownCanonicalError(
-                    f"canonical {target_canonical_id} is unknown or not active")
+            self._require_active_target(txn, target_canonical_id)
             if txn.source_resolution(sid) is not None:
                 raise InvalidTransitionError(
                     "source is already registered; use reassign (governed "
@@ -548,8 +572,11 @@ class DurableIdentityRegistry:
                  source_key: str, target_canonical_id: str, reason: str,
                  confidence: float) -> IdentityResolution:
         """Tier 2 (§7.2): target locked; the current resolution and target
-        liveness are re-read from the ledger inside the transaction. D3:
-        same-target reassignment is a documented no-op without an event."""
+        liveness are re-read from the ledger inside the transaction — the
+        projection never authorizes or blocks a write (review F1); it
+        supplies only the caller's premise (`expected_from`) for conflict
+        detection. D3: same-target reassignment is a documented no-op
+        without an event, verified against the ledger."""
         _validate_namespace(source_namespace, self._permitted)
         _require_component(source_system, "source_system")
         _require_component(source_key, "source_key")
@@ -562,31 +589,33 @@ class DurableIdentityRegistry:
             self._tenant_id, source_namespace, source_system, source_key)
         key = (source_namespace, source_system, source_key)
         current = self._sources.get(key)
-        if current is None:
-            raise InvalidTransitionError(
-                "source is not registered; associate or register first")
-        if current.canonical_id == target_canonical_id:
-            return current.resolution(created=False)  # D3 no-op
-        expected_from = current.canonical_id
+        expected_from = current.canonical_id if current is not None else None
+        # Lock the target and, when the premise is known, its canonical
+        # (review F7: locking the from-canonical matters for concurrency
+        # with merge/split, whose producers land in the follow-up).
+        locked = [target_canonical_id]
+        if expected_from is not None and expected_from != target_canonical_id:
+            locked.append(expected_from)
 
         def work(txn: Any) -> tuple[_SourceRecord, bool]:
-            states = txn.canonical_states([target_canonical_id])
-            if states.get(target_canonical_id) != "active":
-                raise UnknownCanonicalError(
-                    f"canonical {target_canonical_id} is unknown or not active")
             fresh = txn.source_resolution(sid)
             if fresh is None:
                 raise InvalidTransitionError(
                     "source is not registered in the ledger")
             fresh_canonical = fresh["canonical_entity_id"]
             if fresh_canonical == target_canonical_id:
-                # A concurrent decision already achieved the requested
-                # target: idempotent adoption, no second event (§7.2).
+                # The ledger already reflects the requested target
+                # (D3 no-op, or a concurrent decision achieved it):
+                # adopt idempotently, no second event, and no re-validation
+                # — the committed decision is itself the authority (§7.2).
                 return self._adopt_from_fresh(fresh, key, sid), False
-            if fresh_canonical != expected_from:
+            self._require_active_target(txn, target_canonical_id)
+            if expected_from is not None and fresh_canonical != expected_from:
                 # A competing governed decision moved the source elsewhere
                 # under the caller's premise. Never silently re-decide on
-                # top of it (§7.2): the caller reloads and re-decides.
+                # top of it (§7.2): the caller reloads and re-decides. An
+                # unknown premise (stale/empty projection) cannot conflict —
+                # the fresh ledger read is the authority (review F1).
                 raise IdentityConflictError(
                     "competing identity decision moved the source; "
                     "reload and re-decide")
@@ -614,7 +643,7 @@ class DurableIdentityRegistry:
                         rel["status"] = "superseded"
             return record, True
 
-        return self._with_retries(key, sid, [target_canonical_id], work)
+        return self._with_retries(key, sid, locked, work)
 
     def create_canonical(self, *, reason: str,
                          rationale: list[str] | None = None) -> str:
@@ -702,6 +731,29 @@ class DurableIdentityRegistry:
         except Exception as exc:
             raise IdentityRegistryError("identity store unavailable") from exc
 
+    def _require_active_target(self, txn: Any, target_canonical_id: str) -> None:
+        """Validate a reassignment/association target (review F1 semantics).
+
+        Three distinct trust classes (ADR-0024 clarification C10):
+        - lifecycle/retirement: ledger-fresh via the transaction
+          (``canonical_states``); a recorded retirement always rejects.
+        - existence: a ledger creation record (``active``) OR projection
+          knowledge. Projection knowledge is sound for existence because
+          the projection's canonicals are a subset of ledger truth (built
+          from every event at rebuild plus own commits); staleness can
+          only cause a safe false rejection (retry after rebuild), never
+          a false acceptance.
+        - source resolution: always ledger-fresh (never projection).
+        """
+        states = txn.canonical_states([target_canonical_id])
+        state = states.get(target_canonical_id, "unknown")
+        if state == "retired":
+            raise UnknownCanonicalError(
+                f"canonical {target_canonical_id} is retired")
+        if state == "unknown" and target_canonical_id not in self._canonicals:
+            raise UnknownCanonicalError(
+                f"canonical {target_canonical_id} is unknown or not active")
+
     def _read(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Store reads fail closed as registry infrastructure errors (§7.2)."""
         try:
@@ -771,6 +823,32 @@ class DurableIdentityRegistry:
                              payload=payload)
         self._self_check(event, subject)
         return event
+
+    def _adopt(self, winner: ControlEvent, key: tuple[str, str, str],
+               sid: str) -> _SourceRecord:
+        """Adopt a committed ledger decision (validated here: the adoption
+        path must not trust the ledger blindly)."""
+        problems = validate_identity_event(
+            kind=winner.kind.value, subject=winner.subject,
+            tenant_id=self._tenant_id, payload=winner.payload)
+        if problems:
+            raise IdentityRegistryError(
+                f"concurrent event for {sid} failed validation: {'; '.join(problems)}")
+        if winner.payload.get("operation") not in (
+                OP_SOURCE_AUTO_ASSIGNED, OP_SOURCE_GOVERNED_ASSOCIATED,
+                OP_SOURCE_REASSIGNED):
+            raise IdentityRegistryError(
+                f"concurrent event for {sid} has operation "
+                f"{winner.payload.get('operation')!r}")
+        try:
+            record = _record_from_payload(winner.payload, winner.id())
+        except (KeyError, TypeError) as exc:
+            raise IdentityRegistryError(
+                f"concurrent assignment event for {sid} is malformed") from exc
+        if record.sid != sid:
+            raise IdentityRegistryError(
+                f"concurrent event subject/identity mismatch for {sid}")
+        return record
 
     def _adopt_from_fresh(self, fresh: dict[str, Any],
                           key: tuple[str, str, str], sid: str) -> _SourceRecord:
