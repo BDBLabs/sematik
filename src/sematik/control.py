@@ -606,6 +606,9 @@ class _PostgresDecisionTransaction:
             "relationship_id": relationship.get("id"),
             "strategy": relationship.get("strategy"),
             "confidence": relationship.get("confidence"),
+            # The superseded relationship reference (reassignments only),
+            # so adoption paths keep the projection consistent (NEW-1).
+            "previous": payload.get("previous"),
         }
 
 

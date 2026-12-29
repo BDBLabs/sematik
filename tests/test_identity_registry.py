@@ -139,6 +139,7 @@ class _FakeDecisionTransaction:
             "relationship_id": relationship.get("id"),
             "strategy": relationship.get("strategy"),
             "confidence": relationship.get("confidence"),
+            "previous": payload.get("previous"),
         }
 
 
@@ -1026,4 +1027,130 @@ def test_pg_competing_reassignments_conflict_loudly(control_pg):  # noqa: F811 -
     assert len(errors) == 1 and isinstance(errors[0], IdentityConflictError)
     sid = derive_source_identity_id(
         control_pg.tenant, "pg-race", SYSTEM, "race-key")
+    assert len(scoped.resolve_subject(f"identity:source:{sid}")) == 2
+
+
+# ---------------------------------------------------------------------------
+# Re-review-remediation regressions (Flint v1.1 NEW-1/NEW-2, F3 gap)
+# ---------------------------------------------------------------------------
+
+
+def test_chain_read_adoption_supersedes_previous_relationship(store):
+    """NEW-1: the chain-read adoption path must not leave the source's
+    previous relationship active in the live projection."""
+    reg_a = DurableIdentityRegistry(store)
+    initial = reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    target = reg_a.create_canonical(
+        reason="consolidation", rationale=["governance review"])
+    reg_b = DurableIdentityRegistry(store)  # stale projection: X -> initial
+    reg_a.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="deed review", confidence=1.0)
+
+    adopted = reg_b.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    assert adopted.canonical_entity_id == target
+    old_rels = reg_b.relationships_of(
+        canonical_entity_id=initial.canonical_entity_id)
+    assert old_rels, "the stale projection should know the old canonical"
+    assert all(rel["status"] == "superseded" for rel in old_rels)
+    # A fresh rebuild agrees (no projection drift).
+    rebuilt = DurableIdentityRegistry(store).relationships_of(
+        canonical_entity_id=initial.canonical_entity_id)
+    assert all(rel["status"] == "superseded" for rel in rebuilt)
+
+
+def test_noop_adoption_supersedes_previous_relationship(store):
+    """NEW-1: the D3 no-op adoption path syncs the decision's supersession
+    into the live projection too."""
+    reg_a = DurableIdentityRegistry(store)
+    initial = reg_a.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    target = reg_a.create_canonical(reason="r", rationale=["x"])
+    reg_b = DurableIdentityRegistry(store)  # stale projection: X -> initial
+    reg_a.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="deed review", confidence=1.0)
+
+    noop = reg_b.reassign(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+        target_canonical_id=target, reason="same target", confidence=1.0)
+    assert not noop.created
+    old_rels = reg_b.relationships_of(
+        canonical_entity_id=initial.canonical_entity_id)
+    assert all(rel["status"] == "superseded" for rel in old_rels)
+
+
+def test_unrecognized_lifecycle_state_fails_closed(store, monkeypatch):
+    """NEW-2: a lifecycle state outside active|retired|unknown is a
+    protocol violation and fails closed — it never fail-opens."""
+    registry = DurableIdentityRegistry(store)
+    registry.register_source(
+        source_namespace=NS, source_system=SYSTEM, source_key=KEY)
+    target = registry.create_canonical(reason="r", rationale=["x"])
+
+    real_decision_transaction = store.decision_transaction
+
+    class _BogusTxn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def append(self, event):
+            return self._inner.append(event)
+
+        def canonical_states(self, ids):
+            return {cid: "archived" for cid in ids}
+
+        def source_resolution(self, sid):
+            return self._inner.source_resolution(sid)
+
+    @contextmanager
+    def bogus_transaction(locked):
+        with real_decision_transaction(locked) as txn:
+            yield _BogusTxn(txn)
+
+    monkeypatch.setattr(store, "decision_transaction", bogus_transaction)
+    with pytest.raises(IdentityRegistryError,
+                       match="unrecognized canonical lifecycle state"):
+        registry.reassign(
+            source_namespace=NS, source_system=SYSTEM, source_key=KEY,
+            target_canonical_id=target, reason="r", confidence=1.0)
+
+
+def test_pg_same_target_concurrent_reassignment_adopts(control_pg):  # noqa: F811 - pytest fixture injection
+    """§10.5 (F3 gap): concurrent same-target reassignment on the real
+    store — one creates, one adopts idempotently, exactly one event."""
+    scoped = _pg_scoped(control_pg)
+    reg_a = DurableIdentityRegistry(scoped)
+    reg_a.register_source(
+        source_namespace="pg-same", source_system=SYSTEM, source_key="same-key")
+    target = reg_a.create_canonical(reason="r", rationale=["x"])
+    reg_b = DurableIdentityRegistry(_pg_scoped(control_pg))
+    results: list[Any] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def worker(reg):
+        try:
+            barrier.wait()
+            results.append(reg.reassign(
+                source_namespace="pg-same", source_system=SYSTEM,
+                source_key="same-key", target_canonical_id=target,
+                reason="race", confidence=1.0))
+        except BaseException as exc:  # noqa: BLE001 - collected for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(reg_a,)),
+               threading.Thread(target=worker, args=(reg_b,))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert sum(1 for r in results if r.created) == 1
+    assert sum(1 for r in results if not r.created) == 1
+    sid = derive_source_identity_id(
+        control_pg.tenant, "pg-same", SYSTEM, "same-key")
+    # assignment + exactly one reassignment
     assert len(scoped.resolve_subject(f"identity:source:{sid}")) == 2

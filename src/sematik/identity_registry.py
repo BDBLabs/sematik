@@ -503,6 +503,10 @@ class DurableIdentityRegistry:
                 raise IdentityRegistryError(
                     f"concurrent identity assignment for {sid} is unreadable")
             record = self._adopt(winner, key, sid)
+            # Adoption keeps the projection consistent with the ledger
+            # decision it adopts: a reassignment's superseded relationship
+            # must not linger as active in the live projection (NEW-1).
+            self._supersede_from_decision(winner.payload)
             self._commit_source(record, winner.id())
             return record.resolution(created=False)
 
@@ -635,12 +639,12 @@ class DurableIdentityRegistry:
             # Append first: a chain conflict must not mutate the projection.
             record.decision_event_id = txn.append(event)
             # Keep the live projection consistent with the ledger decision:
-            # the superseded relationship is retained, never deleted.
-            old_canonical = self._canonicals.get(fresh_canonical)
-            if old_canonical is not None:
-                for rel in old_canonical.relationships:
-                    if rel["relationship_id"] == fresh["relationship_id"]:
-                        rel["status"] = "superseded"
+            # the superseded relationship is retained, never deleted. The
+            # decision's own `previous` reference is synced too, so a stale
+            # projection never leaves an older relationship active (NEW-1).
+            self._supersede_relationship(fresh_canonical,
+                                         fresh["relationship_id"])
+            self._supersede_from_decision(fresh)
             return record, True
 
         return self._with_retries(key, sid, locked, work)
@@ -744,15 +748,56 @@ class DurableIdentityRegistry:
           only cause a safe false rejection (retry after rebuild), never
           a false acceptance.
         - source resolution: always ledger-fresh (never projection).
+
+        Fail closed on protocol violations: any lifecycle state outside the
+        documented ``active|retired|unknown`` set rejects (review NEW-2).
         """
         states = txn.canonical_states([target_canonical_id])
         state = states.get(target_canonical_id, "unknown")
         if state == "retired":
             raise UnknownCanonicalError(
                 f"canonical {target_canonical_id} is retired")
-        if state == "unknown" and target_canonical_id not in self._canonicals:
-            raise UnknownCanonicalError(
-                f"canonical {target_canonical_id} is unknown or not active")
+        if state == "active":
+            return
+        if state == "unknown":
+            if target_canonical_id not in self._canonicals:
+                raise UnknownCanonicalError(
+                    f"canonical {target_canonical_id} is unknown or not active")
+            return
+        raise IdentityRegistryError(
+            f"unrecognized canonical lifecycle state {state!r} for "
+            f"{target_canonical_id}")
+
+    def _supersede_relationship(self, canonical_id: str,
+                                relationship_id: str) -> None:
+        """Mark one relationship superseded in the live projection (idempotent).
+
+        Adoption paths must keep the projection consistent with the ledger
+        decision they adopt: the superseded relationship is retained, never
+        deleted, and never left looking active (review NEW-1)."""
+        if not canonical_id or not relationship_id:
+            return
+        old_canonical = self._canonicals.get(canonical_id)
+        if old_canonical is None:
+            return
+        for rel in old_canonical.relationships:
+            if rel["relationship_id"] == relationship_id:
+                rel["status"] = "superseded"
+
+    def _supersede_from_decision(self, decision: dict[str, Any]) -> None:
+        """Sync a decision's `previous` supersession into the projection.
+
+        Accepts either a raw event payload or a fresh-resolution dict; both
+        carry `operation` and (for reassignments) `previous`."""
+        if decision.get("operation") != OP_SOURCE_REASSIGNED:
+            return
+        previous = decision.get("previous")
+        if not isinstance(previous, dict):
+            return
+        canonical_id = previous.get("canonical_entity_id")
+        relationship_id = previous.get("relationship_id")
+        if isinstance(canonical_id, str) and isinstance(relationship_id, str):
+            self._supersede_relationship(canonical_id, relationship_id)
 
     def _read(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Store reads fail closed as registry infrastructure errors (§7.2)."""
@@ -869,6 +914,10 @@ class DurableIdentityRegistry:
             relationship_id=fresh["relationship_id"],
             strategy=fresh["strategy"], confidence=fresh["confidence"],
             decision_event_id=fresh["event_id"])
+        # Adoption keeps the projection consistent with the decision it
+        # adopts: a reassignment's superseded relationship must not linger
+        # as active in the live projection (NEW-1).
+        self._supersede_from_decision(fresh)
         self._sources[key] = record
         return record
 

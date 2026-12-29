@@ -812,6 +812,16 @@ re-review.
   never projection. The D3 same-target no-op path performs no re-validation:
   the committed decision referencing the target is itself the authority.
 
+  **Author note (review NEW-3):** the D3 no-op carve-out means a same-target
+  reassignment whose target has a *recorded retirement* would return the
+  current resolution rather than reject. Until retirement producers land
+  (merge/split follow-up), a retired target cannot exist, so the carve-out is
+  unreachable today; when they land, this carve-out must be revisited — either
+  the no-op path re-validates retirement, or this ADR explicitly decides that
+  a source already pointing at a retired target is a ledger inconsistency to
+  surface, not silently adopt. Unrecognized lifecycle states (outside
+  `active|retired|unknown`) fail closed as `IdentityRegistryError` (NEW-2).
+
 ## Consequences
 
 - Identity decisions become durable, tenant- and namespace-scoped,
