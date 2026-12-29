@@ -437,12 +437,25 @@ untouched):
 
 **Tier 1 — source-scoped automatic registration (high volume, no lifecycle
 interaction).** First-encounter/duplicate `register_source` calls mint fresh
-UUID canonicals (no contention) and are serialized by the existing per-subject
-prev chain: two concurrent registrations for one source both see an empty
-chain and propose `prev=None`; exactly one append succeeds; the loser's prev
-validation fails (chain head moved), it reloads, adopts the winner's
-assignment idempotently (`created=False`). Bounded retry (3), then fail
-closed. Result: exactly one `source_auto_assigned` per source identity.
+UUID canonicals (no contention).
+
+> **Implementation note (2026-12-28, discovered by the §10.4 concurrency
+> tests during implementation):** the mechanism originally described here —
+> "the loser's prev validation fails (chain head moved)" — is **not** what
+> the store does: `append` auto-fills `prev=None` from the current chain
+> head, so concurrent first assignments all validate and append, forking
+> the source's identity history (one event per thread, each with its own
+> canonical). The exactly-once *guarantee* is unchanged; the mechanism is
+> corrected to: registration runs inside a **decision transaction keyed on
+> the source identity** (`decision_transaction([sid])`, the same §7.2 tier-2
+> primitive), performing an **in-transaction fresh re-read** of the source's
+> governing decision before appending. Any committed assignment wins and is
+> adopted (`created=False`); only a genuinely unregistered source appends.
+> The per-subject prev chain remains the backstop for generic appends and
+> for concurrent reassignment/association chain races. Accepted tradeoff:
+> registration transactions serialize per tenant for their (short) duration;
+> registration throughput belongs to the P1.3 scale item. No new store
+> capability beyond §7.1 is required.
 
 **Tier 2 — canonical-touching governed writes (association, reassignment;
 merge and split in the follow-up).** The per-source chain alone does **not**

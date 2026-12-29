@@ -466,16 +466,6 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
         raise CompilationError("no compilable steps")
     sql_digest = sql_plan_digest(mapping, steps, source_table=source_table, dialect=dialect)
 
-    sql_plan = TransformationPlan(
-        mapping_id=mapping.id,
-        mapping_digest=mapping.digest(),
-        target_artifact=mapping.target_artifact,
-        steps=tuple(steps),
-        approved_by=mapping.approved_by,
-        approval_ref=mapping.approval_ref,
-        mapping_version=mapping.version,
-        approval_digest=approval.approval_digest if approval is not None else "",
-    )
     if approval is not None and approval.plan_digest != sql_digest:
         raise CompilationError("approval is not bound to the current SQL plan")
     digest = mapping.digest()
@@ -492,12 +482,17 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
 
 def assertion_from_plan_output(plan: TransformationPlan, target: dict[str, Any],
                                provenance: Provenance, mapping: Mapping, *,
-                               target_field: str | None = None) -> Assertion:
+                               target_field: str | None = None,
+                               canonical_identity: str = "") -> Assertion:
     """Wrap a converted target value as an assertion with lineage.
 
     The value is read by exact key (default: the plan's target artifact). A
     falsey value (0, 0.0, False, "") is a real value and is preserved; a
-    missing key is an error — never substitute another field (#27)."""
+    missing key is an error — never substitute another field (#27).
+
+    ``canonical_identity`` is the governed canonical entity identity bound by
+    the identity registry (ADR-0024 §8); "" means no identity recorded — a
+    recorded state, never invented."""
     key = target_field if target_field is not None else plan.target_artifact
     if key not in target:
         raise LineageError(
@@ -511,4 +506,5 @@ def assertion_from_plan_output(plan: TransformationPlan, target: dict[str, Any],
         confidence=mapping.confidence,
         transformation_history=(plan.mapping_digest, plan.digest()),
         validation_state="pending",
+        canonical_identity=canonical_identity,
     )

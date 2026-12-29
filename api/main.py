@@ -100,6 +100,10 @@ class ExecutionPayload(BaseModel):
     domain_pack_version: str = "cpasf@0.1.0"
     golden: list[dict[str, Any]] | None = None
     require_golden: bool = False
+    # ADR-0024 §9.1 (D8): the installation namespace for identity resolution.
+    # Omitted only where the deployment is explicitly configured
+    # single-namespace; otherwise required. No silent fallback.
+    source_namespace: str | None = None
 
 
 class TableData(BaseModel):
@@ -275,6 +279,43 @@ def _object_storage_ready() -> bool:
         parent = path if path.exists() else path.parent
         return os.access(parent, os.W_OK)
     return False
+
+
+def _configured_identity_namespaces() -> set[str] | None:
+    """ADR-0024 §9.1 (D8): namespaces configured/permitted for this
+    deployment's identity registry. Unset/empty means unconfigured: governed
+    operations must then supply an explicit namespace — there is no silent
+    "default" fallback."""
+    raw = os.getenv("SEMATIK_IDENTITY_NAMESPACES", "").strip()
+    if not raw:
+        return None
+    names = {part.strip() for part in raw.split(",") if part.strip()}
+    return names or None
+
+
+def _resolve_source_namespace(payload: ExecutionPayload) -> str:
+    """ADR-0024 §9.1 namespace resolution; fails closed on every violation."""
+    configured = _configured_identity_namespaces()
+    supplied = payload.source_namespace
+    if supplied is not None:
+        if not supplied.strip():
+            raise HTTPException(400, "source_namespace must not be empty")
+        if any(ch <= "\x1f" or ch == "\x7f" for ch in supplied):
+            raise HTTPException(
+                400, "source_namespace must not contain NUL or control characters")
+        if configured is not None and supplied not in configured:
+            raise HTTPException(
+                400, "source_namespace is inconsistent with the configured installation")
+        return supplied
+    if configured is not None and len(configured) == 1:
+        # Explicitly configured single-namespace deployment: the effective
+        # namespace is the configured entry ("default" for the standard name).
+        return next(iter(configured))
+    raise HTTPException(
+        400,
+        "source_namespace is required: the deployment is not configured "
+        "single-namespace (set SEMATIK_IDENTITY_NAMESPACES or supply the namespace)",
+    )
 
 
 @app.get("/api/v1/ready", dependencies=[Depends(require_action("tenant:read"))])
@@ -491,6 +532,15 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
     """Synthetic, explicitly unverified demo execution route."""
     if not payload.synthetic:
         raise HTTPException(status_code=400, detail="synthetic=true is required for demo execution")
+    source_namespace = _resolve_source_namespace(payload)
+    from sematik.identity_registry import InMemoryIdentityRegistry
+    # ADR-0024 §4/§9: demo identity resolution is explicitly non-durable;
+    # the label is surfaced in the response and demo output is never
+    # represented as governed identity.
+    identity_registry = InMemoryIdentityRegistry(
+        label="demo-in-memory",
+        permitted_namespaces=_configured_identity_namespaces(),
+    )
     m = to_mapping(payload.mapping)
     steps = [to_step(s) for s in payload.steps]
     try:
@@ -502,6 +552,8 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
             engine_version="0.0.1",
             provenance_of=lambda r: Provenance(
                 source_system="api", source_record=str(r.get("_id", "?"))),
+            identity_registry=identity_registry,
+            source_namespace=source_namespace,
             demo=True,
             golden=payload.golden,
             require_golden=payload.require_golden,
@@ -518,6 +570,10 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
         "assertions": [],
         "manifest_hash": run.manifest_hash(),
         "plan_digest": plan.digest(),
+        "identity_registered": run.identity_registered,
+        "identity_resolved": run.identity_resolved,
+        "identity_details": run.identity_details,
+        "identity_storage": "in-memory-non-durable",
     }
 
 
@@ -533,6 +589,8 @@ def execute(request: Request,
         raise HTTPException(status_code=400, detail="verified approval_id is required")
     if store is None:
         raise HTTPException(status_code=503, detail="governed control-store resolution is not configured")
+    # ADR-0024 §9.1 (D8): fail closed before any conversion work.
+    source_namespace = _resolve_source_namespace(payload)
 
     steps = [to_step(s) for s in payload.steps]
     try:
@@ -555,6 +613,16 @@ def execute(request: Request,
         plan = compile_mapping(m, steps, approval=token)
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # ADR-0024 §7.2/§9: governed execution uses durable identity resolution;
+    # construction replays the tenant's identity ledger once (§7.3) and any
+    # infrastructure failure fails closed — never a silent in-memory fallback.
+    from sematik.identity import IdentityRegistryError
+    from sematik.identity_registry import DurableIdentityRegistry
+    try:
+        identity_registry = DurableIdentityRegistry(
+            scoped, permitted_namespaces=_configured_identity_namespaces())
+    except Exception:  # noqa: BLE001 - identity store failures fail closed
+        raise HTTPException(status_code=503, detail="identity store unavailable") from None
     try:
         run = run_conversion(
             payload.rows, plan, m,
@@ -563,12 +631,16 @@ def execute(request: Request,
             engine_version="0.0.1",
             provenance_of=lambda r: Provenance(
                 source_system="api", source_record=str(r.get("_id", "?"))),
+            identity_registry=identity_registry,
+            source_namespace=source_namespace,
             approval=token,
             golden=payload.golden,
             require_golden=payload.require_golden,
         )
     except CompilationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IdentityRegistryError:
+        raise HTTPException(status_code=503, detail="identity resolution unavailable") from None
     if response is not None:
         response.headers["Cache-Control"] = "no-store"
     return {
@@ -580,11 +652,15 @@ def execute(request: Request,
         "assertions": [
             {"concept": a.concept, "value": a.value,
              "source": a.provenance.ref(),
-             "history": list(a.transformation_history)}
+             "history": list(a.transformation_history),
+             "canonical_identity": a.canonical_identity}
             for a in run.assertions
         ],
         "manifest_hash": run.manifest_hash(),
         "plan_digest": plan.digest(),
+        "identity_registered": run.identity_registered,
+        "identity_resolved": run.identity_resolved,
+        "identity_details": run.identity_details,
     }
 
 

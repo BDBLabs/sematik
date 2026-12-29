@@ -23,6 +23,8 @@ import json
 import secrets
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -46,6 +48,7 @@ class EventKind(str, Enum):
     APPROVAL_REVOKED = "ApprovalRevoked"
     IDENTITY_ASSIGNED = "IdentityAssigned"
     IDENTITY_REASSIGNED = "IdentityReassigned"
+    IDENTITY_CANONICAL_CREATED = "IdentityCanonicalCreated"
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +169,25 @@ class ControlStore(Protocol):
 
     def latest_approval(self, mapping_digest: str) -> MappingApproved | None:
         """Get the latest approval for a mapping."""
+        ...
+
+
+class DecisionTransaction(Protocol):
+    """ADR-0024 §7.2 tier-2 decision transaction over one open store
+    transaction with sorted canonical locks held."""
+
+    def append(self, event: ControlEvent) -> str:
+        """Insert one event inside this transaction (chain + actor bound)."""
+        ...
+
+    def canonical_states(self, canonical_ids: list[str]) -> dict[str, str]:
+        """Fresh in-transaction lifecycle state per canonical id:
+        "active" | "retired" | "unknown" (no events). Never projection-based."""
+        ...
+
+    def source_resolution(self, source_identity_id: str) -> dict[str, Any] | None:
+        """Fresh in-transaction latest governing decision for one source
+        identity (assignment/reassignment), or None when unregistered."""
         ...
 
 
@@ -350,40 +372,99 @@ class PostgresControlStore:
         conn = self.connection(tenant_id)
         try:
             with conn, conn.transaction():
-                # Serialize per-tenant seq allocation and chain-head reads.
-                # Without this lock, concurrent appends can compute the same
-                # MAX(seq)+1 (duplicate seq, even across subjects) or read a
-                # stale chain head and fork the per-subject prev chain.
+                event_id = self._append_in_transaction(
+                    conn, tenant_id=tenant_id, issuer=issuer, actor_id=actor_id, event=event)
+            return event_id
+        finally:
+            conn.close()
+
+    def _append_in_transaction(self, conn, *, tenant_id: str, issuer: str,
+                               actor_id: str, event: ControlEvent) -> str:
+        """Insert one event inside the caller's open transaction.
+
+        Serialize per-tenant seq allocation and chain-head reads. Without
+        this lock, concurrent appends can compute the same MAX(seq)+1
+        (duplicate seq, even across subjects) or read a stale chain head and
+        fork the per-subject prev chain. The advisory lock is re-entrant
+        within the same transaction, so ``decision_transaction`` callers that
+        already hold it take it again harmlessly (ADR-0024 §7.2)."""
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(('x' || substr(md5(%s), 1, 16))::bit(64)::bigint)",
+            (tenant_id,),
+        )
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM sematik_control_events_v1 "
+            "WHERE tenant_id = %s",
+            (tenant_id,),
+        ).fetchone()
+        seq = int(row["next_seq"])
+        previous = conn.execute(
+            "SELECT id FROM sematik_control_events_v1 "
+            "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
+            (tenant_id, event.subject),
+        ).fetchone()
+        expected_prev = previous["id"] if previous else None
+        if event.prev not in (None, "", expected_prev):
+            raise ValueError("Control event prev does not match the subject chain")
+        if event.prev in (None, ""):
+            object.__setattr__(event, "prev", expected_prev)
+        event_id = event.id()
+        conn.execute(
+            "INSERT INTO sematik_control_events_v1 "
+            "(tenant_id, issuer, actor_id, id, kind, subject, actor, payload, prev, recorded_at, seq) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (tenant_id, issuer, actor_id, event_id, event.kind.value,
+             event.subject, event.actor, json.dumps(event.payload), event.prev,
+             event.recorded_at, seq),
+        )
+        return event_id
+
+    def events_of_kind(self, kind: Any, *, tenant_id: str) -> list[ControlEvent]:
+        """Tenant-scoped, seq-ordered events of one kind (ADR-0024 §7.1).
+
+        The only ledger-scan path; used exclusively by identity registry
+        rebuild(). Resolution never uses it."""
+        kind_value = kind.value if isinstance(kind, EventKind) else kind
+        conn = self.connection(tenant_id)
+        try:
+            rows = conn.execute(
+                "SELECT id, kind, subject, actor, payload, prev, recorded_at, seq "
+                "FROM sematik_control_events_v1 WHERE kind = %s ORDER BY seq",
+                (kind_value,),
+            ).fetchall()
+            return [self._row_to_event(row) for row in rows]
+        finally:
+            conn.close()
+
+    @contextmanager
+    def decision_transaction(self, locked_canonicals: list[str], *, tenant_id: str,
+                             issuer: str, actor_id: str) -> Iterator[DecisionTransaction]:
+        """ADR-0024 §7.2 tier-2: serialize canonical lifecycle operations.
+
+        Acquires the per-tenant seq advisory lock (re-entrant with append)
+        and then tenant-scoped advisory locks on all affected canonical ids in
+        sorted order (deadlock-free), exposing ``.append`` and fresh in-
+        transaction ledger reads. Write-side validation reads the ledger
+        here, never the registry's possibly-stale projection."""
+        if not all(isinstance(value, str) and value for value in (tenant_id, issuer, actor_id)):
+            raise ValueError("tenant_id, issuer, and actor_id are required")
+        for cid in locked_canonicals:
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError("locked canonical ids must be non-empty strings")
+        conn = self.connection(tenant_id)
+        try:
+            with conn, conn.transaction():
                 conn.execute(
                     "SELECT pg_advisory_xact_lock(('x' || substr(md5(%s), 1, 16))::bit(64)::bigint)",
                     (tenant_id,),
                 )
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM sematik_control_events_v1 "
-                    "WHERE tenant_id = %s",
-                    (tenant_id,),
-                ).fetchone()
-                seq = int(row["next_seq"])
-                previous = conn.execute(
-                    "SELECT id FROM sematik_control_events_v1 "
-                    "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
-                    (tenant_id, event.subject),
-                ).fetchone()
-                expected_prev = previous["id"] if previous else None
-                if event.prev not in (None, "", expected_prev):
-                    raise ValueError("Control event prev does not match the subject chain")
-                if event.prev in (None, ""):
-                    object.__setattr__(event, "prev", expected_prev)
-                event_id = event.id()
-                conn.execute(
-                    "INSERT INTO sematik_control_events_v1 "
-                    "(tenant_id, issuer, actor_id, id, kind, subject, actor, payload, prev, recorded_at, seq) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (tenant_id, issuer, actor_id, event_id, event.kind.value,
-                     event.subject, event.actor, json.dumps(event.payload), event.prev,
-                     event.recorded_at, seq),
-                )
-            return event_id
+                for cid in sorted(set(locked_canonicals)):
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(('x' || substr(md5(%s), 1, 16))::bit(64)::bigint)",
+                        (f"sematik-identity:{tenant_id}:{cid}",),
+                    )
+                yield _PostgresDecisionTransaction(
+                    self, conn, tenant_id=tenant_id, issuer=issuer, actor_id=actor_id)
         finally:
             conn.close()
 
@@ -463,6 +544,71 @@ class PostgresControlStore:
         return event
 
 
+class _PostgresDecisionTransaction:
+    """One open PostgreSQL transaction holding the tenant seq lock and sorted
+    tenant-scoped canonical advisory locks (ADR-0024 §7.2 tier 2)."""
+
+    _SOURCE_OPS = ("source_auto_assigned", "source_governed_associated",
+                   "source_reassigned")
+
+    def __init__(self, store: PostgresControlStore, conn, *, tenant_id: str,
+                 issuer: str, actor_id: str):
+        self._store = store
+        self._conn = conn
+        self._tenant_id = tenant_id
+        self._issuer = issuer
+        self._actor_id = actor_id
+
+    def append(self, event: ControlEvent) -> str:
+        if event.actor != self._actor_id:
+            raise ValueError("Control event actor does not match authenticated actor")
+        return self._store._append_in_transaction(
+            self._conn, tenant_id=self._tenant_id, issuer=self._issuer,
+            actor_id=self._actor_id, event=event)
+
+    def canonical_states(self, canonical_ids: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for cid in canonical_ids:
+            row = self._conn.execute(
+                "SELECT payload FROM sematik_control_events_v1 "
+                "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
+                (self._tenant_id, f"identity:canonical:{cid}"),
+            ).fetchone()
+            if row is None:
+                out[cid] = "unknown"
+                continue
+            operation = json.loads(row["payload"]).get("operation")
+            # Retirement producers land with merge/split (follow-up
+            # increment); until then a recorded canonical is active.
+            out[cid] = ("retired" if operation in ("entity_merged", "entity_split")
+                        else "active")
+        return out
+
+    def source_resolution(self, source_identity_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT id, payload FROM sematik_control_events_v1 "
+            "WHERE tenant_id = %s AND subject = %s ORDER BY seq DESC LIMIT 1",
+            (self._tenant_id, f"identity:source:{source_identity_id}"),
+        ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload"])
+        operation = payload.get("operation")
+        if operation not in self._SOURCE_OPS:
+            return None
+        canonical = payload.get("canonical") or {}
+        relationship = payload.get("relationship") or {}
+        return {
+            "event_id": row["id"],
+            "operation": operation,
+            "canonical_entity_id": (canonical.get("to_entity_id")
+                                    or canonical.get("entity_id")),
+            "relationship_id": relationship.get("id"),
+            "strategy": relationship.get("strategy"),
+            "confidence": relationship.get("confidence"),
+        }
+
+
 class ScopedControlStore:
     """Tenant-bound view of a PostgreSQL store for verification and API writes."""
 
@@ -503,6 +649,23 @@ class ScopedControlStore:
 
     def latest_approval(self, mapping_digest: str) -> MappingApproved | None:
         return self.store.latest_approval(mapping_digest, tenant_id=self.tenant_id)
+
+    def events_of_kind(self, kind: Any) -> list[ControlEvent]:
+        return self.store.events_of_kind(kind, tenant_id=self.tenant_id)
+
+    @contextmanager
+    def decision_transaction(self, locked_canonicals: list[str]) -> Iterator[DecisionTransaction]:
+        if not self.issuer or not self.actor_id:
+            raise RuntimeError(
+                "decision transactions require tenant-bound issuer and actor context"
+            )
+        with self.store.decision_transaction(
+            locked_canonicals,
+            tenant_id=self.tenant_id,
+            issuer=self.issuer,
+            actor_id=self.actor_id,
+        ) as txn:
+            yield txn
 
 
 # ---------------------------------------------------------------------------

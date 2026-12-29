@@ -23,6 +23,7 @@ from .compiler import (
     TransformationPlan,
     assertion_from_plan_output,
 )
+from .identity import IdentityConflictError
 from .mapping import Mapping
 from .model import Assertion, Provenance
 
@@ -54,8 +55,13 @@ class ConversionRun:
     exceptions: list[RunException] = field(default_factory=list)
     outputs: list[dict[str, Any]] = field(default_factory=list)
     assertions: list[Assertion] = field(default_factory=list)
+    # ADR-0024 §9 identity run report. Derived from the ledger-bound
+    # resolutions; not part of the manifest digest (assertion fingerprints
+    # bind canonical identity via assertion-fingerprint-v2, §8).
+    identity_registered: int = 0
+    identity_resolved: int = 0
+    identity_details: list[dict[str, Any]] = field(default_factory=list)
     golden: dict[str, Any] | None = None
-    approval_digest: str = ""
     approval_digest: str = ""
 
     def manifest_hash(self) -> str:
@@ -72,7 +78,6 @@ class ConversionRun:
             "exceptions": _digest([vars(e) for e in self.exceptions]),
             "assertions": _digest([a.fingerprint() for a in self.assertions]),
             "golden_ok": None if self.golden is None else self.golden.get("ok"),
-            "approval_digest": self.approval_digest,
             "approval_digest": self.approval_digest,
         }
         return _digest(payload)
@@ -98,6 +103,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                    mapping: Mapping, *, source_snapshot: str,
                    domain_pack_version: str, engine_version: str,
                    provenance_of: Callable[[dict[str, Any]], Provenance | None],
+                   identity_registry: Any = None,
+                   source_namespace: str | None = None,
                    approval: Any = None,
                    demo: bool = False,
                    golden: list[dict[str, Any]] | None = None,
@@ -123,6 +130,15 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
     if not callable(provenance_of):
         raise CompilationError(
             "provenance_of is required: every converted record must carry source lineage")
+    if identity_registry is not None:
+        # ADR-0024 §7.2/§9: governed execution never proceeds without durable
+        # identity recording, and never guesses an installation namespace.
+        if not isinstance(source_namespace, str) or not source_namespace:
+            raise CompilationError(
+                "source_namespace is required when an identity registry is configured")
+        if any(ch <= "\x1f" or ch == "\x7f" for ch in source_namespace):
+            raise CompilationError(
+                "source_namespace must not contain NUL or control characters")
     if require_golden:
         # The exact immutable plan proves itself against required evidence
         # BEFORE any source row converts — a failing anchor means the
@@ -138,6 +154,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         approval_digest=approval.approval_digest if approval is not None else "",
     )
     source_hash = hashlib.sha256()
+    identity_registered = 0
+    identity_resolved = 0
 
     def reject(
         record_id: str,
@@ -164,7 +182,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         rid = str(row.get("_id", "?"))
         try:
             provenance = provenance_of(row)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - a provenance hook failure rejects
+            # the record, never aborts the batch; the reason names the type.
             reject(rid, f"provenance lookup failed: {type(e).__name__}", "lineage")
             continue
         if (
@@ -180,6 +199,38 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 provenance if isinstance(provenance, Provenance) else None,
             )
             continue
+        # ADR-0024 §7.2/§9: identity resolution precedes conversion. A
+        # per-record conflict after bounded retry rejects the record; any
+        # other registry/infrastructure failure aborts the run (governed
+        # execution never proceeds without durable identity recording).
+        identity = None
+        if identity_registry is not None:
+            try:
+                identity = identity_registry.register_source(
+                    source_namespace=source_namespace,
+                    source_system=provenance.source_system,
+                    source_key=provenance.source_record,
+                )
+            except IdentityConflictError as exc:
+                reject(rid, f"identity conflict: {str(exc)[:200]}",
+                       "identity", provenance)
+                continue
+            if identity.created:
+                identity_registered += 1
+            else:
+                identity_resolved += 1
+            run.identity_details.append({
+                "record_id": rid,
+                "source_namespace": source_namespace,
+                "source_system": provenance.source_system,
+                "source_key": provenance.source_record,
+                "source_identity_id": identity.source_identity_id,
+                "canonical_entity_id": identity.canonical_entity_id,
+                "relationship_id": identity.relationship_id,
+                "strategy": identity.strategy,
+                "decision_event_id": identity.decision_event_id,
+                "created": identity.created,
+            })
         try:
             out = plan.execute(row)
         except ConversionUngecognizable as e:
@@ -187,7 +238,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
             continue
         except CompilationError:
             raise  # a defective plan is not a bad record — fail the run loudly
-        except Exception as e:  # unexpected data shape: reject the record, keep the batch
+        except Exception as e:  # noqa: BLE001 - unexpected data shape: reject
+            # the record, keep the batch; the reason names the type.
             reject(
                 rid,
                 f"unexpected {type(e).__name__}: {str(e)[:200]}",
@@ -196,7 +248,11 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
             )
             continue
         try:
-            assertion = assertion_from_plan_output(plan, out, provenance, mapping)
+            assertion = assertion_from_plan_output(
+                plan, out, provenance, mapping,
+                canonical_identity=(identity.canonical_entity_id
+                                    if identity is not None else ""),
+            )
         except LineageError as e:
             reject(rid, str(e), "lineage", provenance)
             continue
@@ -208,6 +264,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
     if run.converted + run.rejected != run.total_records:
         raise RuntimeError("run accounting invariant violated: "
                            "converted + rejected != total_records")
+    run.identity_registered = identity_registered
+    run.identity_resolved = identity_resolved
     if golden is not None:
         from .golden import run_golden_records
         # With require_golden the same evidence already gated this run

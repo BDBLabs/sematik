@@ -74,7 +74,7 @@ class Confidence:
 
     @classmethod
     def from_evidence_strength(cls, strength: str,
-                                drivers: tuple[str, ...] = ()) -> "Confidence":
+                                drivers: tuple[str, ...] = ()) -> Confidence:
         """Create an *uncalibrated* Confidence from an ordinal evidence
         strength (weak/moderate/strong) until a calibration set exists
         (#36).
@@ -109,6 +109,9 @@ class Assertion:
     provenance: Provenance = field(default_factory=lambda: Provenance(""))
     temporal: TemporalContext = field(default_factory=TemporalContext)
     authority: str = ""
+    # ADR-0024 §8: governed canonical entity identity. "" means "no identity
+    # recorded" — itself a recorded, distinguishable state, never invented.
+    canonical_identity: str = ""
     confidence: Confidence = field(default_factory=lambda: Confidence(1.0))
     transformation_history: tuple[str, ...] = ()
     conflict_status: str = "none"
@@ -117,10 +120,31 @@ class Assertion:
     id: str = field(default_factory=lambda: "asrt_" + uuid.uuid4().hex[:12])
 
     def fingerprint(self) -> str:
+        """assertion-fingerprint-v2 (ADR-0024 §8, D1).
+
+        Explicitly versioned payload binding canonical identity, the known
+        temporal dimensions, and authority into the semantic fingerprint: two
+        assertions with equal concept/value but a different canonical entity
+        are different claims and must not collide. v2 is deterministic.
+        Consequence (documented, not silent): v1 hashes are not comparable
+        across the migration; pre-production, no historical hashes migrated.
+        """
+        temporal_payload: dict[str, Any] = {}
+        for dim, value in self.temporal.__dict__.items():
+            if value is None or value == "":
+                continue
+            temporal_payload[dim] = (
+                value.isoformat() if isinstance(value, (date, datetime)) else value
+            )
         payload = json.dumps(
-            {"concept": self.concept, "value": self.value, "units": self.units,
+            {"version": "assertion-fingerprint-v2",
+             "concept": self.concept, "value": self.value, "units": self.units,
              "datatype": self.datatype, "provenance": self.provenance.ref(),
-             "derivation": self.derivation.value}, sort_keys=True, default=str)
+             "derivation": self.derivation.value,
+             "canonical_identity": self.canonical_identity,
+             "temporal": temporal_payload,
+             "authority": self.authority},
+            sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
