@@ -424,7 +424,8 @@ class AuthStore:
                 conn,
                 f"""SELECT issuer, subject, tenant_id, roles_json, active
                     FROM {MEMBERSHIP_TABLE}
-                    WHERE issuer = ? AND subject = ? AND active = ?""",
+                    WHERE issuer = ? AND subject = ? AND active = ?
+                    ORDER BY tenant_id""",
                 (issuer, subject, True),
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -484,18 +485,27 @@ class AuthStore:
             )
             if record.used_at is not None or record.expires_at <= now:
                 return None
-            self._execute(
+            # The conditional UPDATE is the single-use barrier. The expiry
+            # predicate runs against the database clock inside the same
+            # statement, so a state cannot pass the Python-side check above
+            # and then expire before consumption. Second-granularity
+            # truncation on SQLite expires states early (fail-closed), never
+            # late; PENDING_TTL makes the loss immaterial.
+            if self.postgres_dsn:
+                expiry_predicate = "expires_at::timestamptz > now()"
+            else:
+                expiry_predicate = (
+                    "CAST(strftime('%s', expires_at) AS INTEGER) "
+                    "> CAST(strftime('%s', 'now') AS INTEGER)"
+                )
+            result = self._execute(
                 conn,
-                f"UPDATE {STATE_TABLE} SET used_at = ? WHERE state_hash = ? AND used_at IS NULL",
+                f"""UPDATE {STATE_TABLE} SET used_at = ?
+                    WHERE state_hash = ? AND used_at IS NULL
+                    AND {expiry_predicate}""",
                 (_iso(now), state_hash),
             )
-            # Ensure the update applied (single-use).
-            updated = self._execute(
-                conn,
-                f"SELECT used_at FROM {STATE_TABLE} WHERE state_hash = ?",
-                (state_hash,),
-            ).fetchone()
-            if updated is None or updated["used_at"] != _iso(now):
+            if result.rowcount != 1:
                 return None
             return record
 

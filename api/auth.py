@@ -79,8 +79,9 @@ def _session_principal(request: Request, store: AuthStore | None) -> Principal |
                 raise HTTPException(403, "access denied")
     try:
         record = store.get_session(session_token=token)
-    except Exception:  # noqa: BLE001 - storage failures deny
-        denied("session_lookup_failed")
+    except Exception:  # noqa: BLE001 - a storage outage must not look like invalid auth
+        _audit(request, result="deny", reason="session_store_unavailable")
+        raise HTTPException(503, "authentication unavailable") from None
     if record is None:
         denied("session_invalid_or_expired")
     check_csrf(record)
