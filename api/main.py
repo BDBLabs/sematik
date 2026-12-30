@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from api.auth import authorize_resource, require_action
+from api.auth import authenticated_principal, authorize_resource, require_action
 from api.auth_routes import router as auth_router
 from api.control import bind_control_store, get_control_store
 from api.control import router as control_router
@@ -202,6 +202,12 @@ _OPS_LOG = logging.getLogger("sematik.operational")
 _PRIVATE_PATHS = (
     "/api/v1/auth", "/api/v1/documents", "/api/v1/projects", "/api/v1/control",
 )
+# ADR-0023 §3: governed responses AND governed errors are Cache-Control:
+# no-store. The governed conversion routes are not under _PRIVATE_PATHS, so
+# they are covered here explicitly (the "/api/v1/compile" prefix also covers
+# "/api/v1/compile-sql"). HTTPException error responses (400/403/503) now
+# carry the header via the middleware instead of only the success paths.
+_GOVERNED_PATHS = ("/api/v1/compile", "/api/v1/execute")
 
 
 def _log_event(event: str, **fields: Any) -> None:
@@ -233,7 +239,7 @@ async def request_context(request: Request, call_next):
                actor=principal.actor_id if principal else "-",
                tenant=principal.tenant_id if principal else "-")
     response.headers["X-Request-ID"] = request_id
-    if request.url.path.startswith(_PRIVATE_PATHS):
+    if request.url.path.startswith(_PRIVATE_PATHS + _GOVERNED_PATHS):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -442,7 +448,9 @@ def demo_compile(mapping: MappingIn, steps: list[StepIn]) -> dict[str, Any]:
 def compile(request: Request,
             mapping: MappingIn, steps: list[StepIn], approval_id: str | None = Body(None),
             store: Annotated[Any, Depends(get_control_store)] = None,
-            principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+            # Enforced once by the route decorator; supplies the cached
+            # principal only (no second policy evaluation/audit — #76 N1).
+            principal: Annotated[Principal, Depends(authenticated_principal)] = None,
             response: Response = None) -> dict[str, Any]:
     """Compile an approved Mapping + steps into an executable TransformationPlan."""
     if not approval_id:
@@ -509,7 +517,7 @@ def compile_sql(request: Request,
                 dialect: str = Body("postgres"),
                 approval_id: str | None = Body(None),
                 store: Annotated[Any, Depends(get_control_store)] = None,
-                principal: Annotated[Principal, Depends(require_action("conversion:plan"))] = None,
+                principal: Annotated[Principal, Depends(authenticated_principal)] = None,
                 response: Response = None) -> dict[str, Any]:
     """Governed SQL lowering; control-store resolution is required."""
     if not approval_id:
@@ -525,7 +533,12 @@ def compile_sql(request: Request,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     from sematik.control import verify_approval
     scoped = bind_control_store(store, principal)
-    compile_mapping(m, sql_steps, demo=True)
+    try:
+        # Pre-store structural gate: a structurally incomplete mapping is a
+        # client error (400), never an unhandled 500 (post-merge N2).
+        compile_mapping(m, sql_steps, demo=True)
+    except CompilationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     sql_digest = sql_plan_digest(m, sql_steps, source_table=source_table, dialect=dialect)
     try:
         token, problems = verify_approval(
@@ -612,7 +625,9 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
 def execute(request: Request,
             payload: ExecutionPayload,
             store: Annotated[Any, Depends(get_control_store)] = None,
-            principal: Annotated[Principal, Depends(require_action("conversion:execute"))] = None,
+            # Enforced once by the route decorator; supplies the cached
+            # principal only (no second policy evaluation/audit — #76 N1).
+            principal: Annotated[Principal, Depends(authenticated_principal)] = None,
             response: Response = None) -> dict[str, Any]:
     """Run a compiled plan over source rows (spec §29/§30)."""
     m = to_mapping(payload.mapping)

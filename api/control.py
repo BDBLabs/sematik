@@ -178,7 +178,11 @@ def get_control_store():
     Only PostgreSQL is accepted for governed Control operations. Returning None
     keeps route-level fail-closed status ordering explicit.
     """
-    dsn = os.getenv("SEMATIK_PROJECT_DATABASE_URL")
+    # A whitespace-only DSN is unconfigured, not a broken store: fail closed
+    # as 503 "not configured" at the route, never an unhandled 500 (post-
+    # merge N4). Stripping is safe: surrounding whitespace is not part of a
+    # DSN's meaning.
+    dsn = (os.getenv("SEMATIK_PROJECT_DATABASE_URL") or "").strip()
     if not dsn:
         return None
     from sematik.control import PostgresControlStore
