@@ -173,7 +173,8 @@ def test_demo_routes_are_explicitly_unverified(rows):
 
     executed = client.post(
         "/api/v1/demo/execute",
-        json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows},
+        json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows,
+              "source_namespace": "default"},
     )
     assert executed.status_code == 200
     assert executed.json()["approval"] == "demo-unverified"
@@ -469,7 +470,10 @@ def test_semantic_entropy_flagged_never_raises():
 def _demo_execution(rows, **extra):
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    payload = {"mapping": m, "steps": steps, "synthetic": True, "rows": rows}
+    # ADR-0024 §9.1: an unconfigured deployment requires an explicit
+    # namespace on every execution (merge integration with PR #81).
+    payload = {"mapping": m, "steps": steps, "synthetic": True, "rows": rows,
+               "source_namespace": "default"}
     payload.update(extra)
     return client.post("/api/v1/demo/execute", json=payload)
 
