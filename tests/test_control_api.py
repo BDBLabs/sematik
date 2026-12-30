@@ -18,12 +18,12 @@ from typing import ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
+from test_identity_registry import _FakeScopedStore
 
 from api.auth import get_identity_provider
 from api.control import get_control_store
 from api.main import app
 from sematik.access import Principal
-from sematik.control import SQLiteControlStore
 
 ARTIFACT = "LEGACYDB.PARCEL"
 POLICY_ID = "synthetic-policy-v1"
@@ -84,33 +84,36 @@ def _sql_plan() -> dict:
 
 
 class _ScopedSQLite:
+    """Tenant-bound fake store delegating to the ADR-0024 identity-capable
+    fake (_FakeScopedStore), so the control lifecycle and identity wiring run
+    against one consistent tenant log with the §7 store capabilities."""
+
     def __init__(self, path: pathlib.Path, *, tenant_id: str, issuer: str, actor_id: str):
         assert tenant_id and issuer and actor_id
         self.path = path
         self.tenant_id = tenant_id
         self.issuer = issuer
         self.actor_id = actor_id
-
-    def _call(self, method: str, *args):
-        store = SQLiteControlStore(self.path)
-        try:
-            return getattr(store, method)(*args)
-        finally:
-            store.close()
+        self._impl = _FakeScopedStore(
+            path, tenant_id=tenant_id, issuer=issuer, actor_id=actor_id)
 
     def append(self, event) -> str:
-        if event.actor != self.actor_id:
-            raise ValueError("event actor must match the authenticated principal")
-        return self._call("append", event)
+        return self._impl.append(event)
 
     def get(self, event_id: str):
-        return self._call("get", event_id)
+        return self._impl.get(event_id)
 
     def resolve_subject(self, subject: str):
-        return self._call("resolve_subject", subject)
+        return self._impl.resolve_subject(subject)
 
     def latest_approval(self, mapping_digest: str):
-        return self._call("latest_approval", mapping_digest)
+        return self._impl.latest_approval(mapping_digest)
+
+    def events_of_kind(self, kind):
+        return self._impl.events_of_kind(kind)
+
+    def decision_transaction(self, locked_canonicals):
+        return self._impl.decision_transaction(locked_canonicals)
 
 
 class _MultiTenantSQLiteStore:
@@ -366,6 +369,7 @@ def test_missing_control_store_fails_closed(control_client):
             "steps": COPY_STEPS,
             "approval_id": "not-verified",
             "rows": [{"_id": "row-1", "APN": "001-002"}],
+            "source_namespace": "default",
         },
     )
     assert r.status_code == 503
@@ -536,6 +540,7 @@ def test_full_governed_control_lifecycle_binding_and_revocation(control_client):
             "steps": COPY_STEPS,
             "approval_id": approval_id,
             "rows": [{"_id": "row-1", "APN": "001-002"}],
+            "source_namespace": "default",
             "source_snapshot": "synthetic-snapshot",
         },
     )
@@ -552,6 +557,7 @@ def test_full_governed_control_lifecycle_binding_and_revocation(control_client):
             "steps": COPY_STEPS,
             "approval_id": approval_id,
             "rows": [{"_id": "row-1", "APN": "001-002"}],
+            "source_namespace": "default",
         },
     )
     assert other_tenant_execute.status_code == 403
@@ -676,6 +682,7 @@ def test_full_governed_control_lifecycle_binding_and_revocation(control_client):
             "steps": COPY_STEPS,
             "approval_id": approval_id,
             "rows": [{"_id": "row-1", "APN": "001-002"}],
+            "source_namespace": "default",
         },
     )
     assert execute_after_revoke.status_code == 403
@@ -1084,6 +1091,7 @@ def test_governed_routes_return_no_store(control_client):
             "steps": COPY_STEPS,
             "approval_id": approval_id,
             "rows": [{"_id": "row-1", "APN": "001-002"}],
+            "source_namespace": "default",
         },
     )
     assert executed.status_code == 200, executed.text

@@ -212,6 +212,7 @@ def test_governed_routes_fail_closed_when_store_unreachable(monkeypatch):
     r = client.post("/api/v1/execute", json={
         "mapping": m, "steps": copy_steps,
         "rows": [{"_id": "r1", "APN": "001-002"}], "approval_id": approval_id,
+        "source_namespace": "default",
     })
     assert r.status_code == 503
     assert r.json()["detail"] == "control store unavailable"
@@ -326,6 +327,7 @@ def test_execute_full_lifecycle(rows):
         "steps": steps,
         "synthetic": True,
         "rows": rows,
+        "source_namespace": "default",
     })
     assert r.status_code == 200
     result = r.json()
@@ -342,7 +344,7 @@ def test_execute_preserves_int_totals(rows):
     """derive_sum must preserve int types (issue #31), not coerce to float."""
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows})
+    r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows, "source_namespace": "default"})
     assert r.status_code == 200
     # total_assessed in first output should be 200000 (int), not 200000.0
     for out in r.json()["outputs"]:
@@ -365,6 +367,7 @@ def test_execute_golden_gate_blocks_failing_plan(rows):
         "rows": rows[:1],
         "golden": bad_golden,
         "require_golden": True,
+        "source_namespace": "default",
     })
     assert r.status_code == 400
     assert "golden" in r.json()["detail"].lower()
@@ -377,7 +380,7 @@ def test_execute_golden_gate_blocks_failing_plan(rows):
 def test_population_reconciliation(rows):
     m = client.get("/api/v1/fixture/demo-mapping").json()
     steps = client.get("/api/v1/fixture/demo-steps").json()
-    exec_r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows})
+    exec_r = client.post("/api/v1/demo/execute", json={"mapping": m, "steps": steps, "synthetic": True, "rows": rows, "source_namespace": "default"})
     outputs = exec_r.json()["outputs"]
     r = client.post("/api/v1/reconcile/population",
                     json={"rows": rows, "outputs": outputs,
