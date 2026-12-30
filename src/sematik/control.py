@@ -811,8 +811,11 @@ def approval_event_problems(
     # (the listing check rejects a mismatched artifact) nor cited (question
     # resolution validates the cited evidence's artifact binding), so
     # requiring it here would permanently deadlock this approval with no
-    # remediation path. Such evidence is instead enforced in the context of
-    # its own artifact, whose discovery scans the same mapping subjects.
+    # remediation path. Such incoherent (mapping_digest, artifact) pairs
+    # satisfy no approval's binding at once and are ignored rather than
+    # blocking; coherent evidence for another artifact carries that
+    # artifact's mapping digest (a mapping digest binds its source
+    # artifact) and is discovered under that artifact's own approval.
     # Well-formed evidence for this artifact remains fully enforced.
     #
     # Discover all contradicting evidence for this mapping, including evidence
@@ -833,9 +836,8 @@ def approval_event_problems(
 
     # Discover all supporting evidence for this mapping and ensure it is
     # listed in the approval's evidence_ids. Artifact-scoped per the N1
-    # rationale above: a mis-artifact (or artifact-less) SUPPORTS event
-    # belongs to its own artifact's evidence space and must not deadlock
-    # this approval.
+    # rationale above: a mis-artifact (or artifact-less) SUPPORTS event is
+    # ignored rather than deadlocking this approval.
     listed_evidence_ids = set(event.evidence_ids)
     for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
         for eid in store.resolve_subject(subject_id):
