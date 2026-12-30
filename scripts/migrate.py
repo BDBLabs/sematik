@@ -61,7 +61,8 @@ def _initialize_stores(backend: str) -> None:
         DocumentStore(**kwargs, object_store=configured_object_store()),
     )
     for store in stores:
-        store.initialize()
+        if store is not None:
+            store.initialize()
     if backend != "postgres":
         return
     conn, _ = _connect()

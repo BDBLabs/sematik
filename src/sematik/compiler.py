@@ -59,6 +59,19 @@ def _canon(value: Any) -> Any:
     return value
 
 
+def sql_plan_digest(mapping: Mapping, steps: list[PlanStep], *,
+                    source_table: str, dialect: str) -> str:
+    """Canonical digest for governed SQL lowering, including source and dialect."""
+    payload = json.dumps({
+        "mapping_digest": mapping.digest(),
+        "target": mapping.target_artifact,
+        "steps": [{"op": s.op, "args": _canon(s.args)} for s in steps],
+        "source_table": source_table,
+        "dialect": dialect,
+    }, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class PlanStep:
     op: str
@@ -451,14 +464,7 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
             raise CompilationError(f"no SQL lowering for op {step.op}")
     if not select_exprs:
         raise CompilationError("no compilable steps")
-    sql_payload = json.dumps({
-        "mapping_digest": mapping.digest(),
-        "target": mapping.target_artifact,
-        "steps": [{"op": s.op, "args": _canon(s.args)} for s in steps],
-        "source_table": source_table,
-        "dialect": dialect,
-    }, sort_keys=True, default=str)
-    sql_plan_digest = hashlib.sha256(sql_payload.encode()).hexdigest()
+    sql_digest = sql_plan_digest(mapping, steps, source_table=source_table, dialect=dialect)
 
     sql_plan = TransformationPlan(
         mapping_id=mapping.id,
@@ -470,7 +476,7 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
         mapping_version=mapping.version,
         approval_digest=approval.approval_digest if approval is not None else "",
     )
-    if approval is not None and approval.plan_digest != sql_plan_digest:
+    if approval is not None and approval.plan_digest != sql_digest:
         raise CompilationError("approval is not bound to the current SQL plan")
     digest = mapping.digest()
     table = quote_ident(source_table, dialect)

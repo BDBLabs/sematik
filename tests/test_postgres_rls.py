@@ -49,6 +49,7 @@ TENANT_TABLES = (
     "sematik_auth_events_v1",
     "sematik_documents_v1",
     "sematik_passages_v1",
+    "sematik_control_events_v1",
 )
 SPECIAL_TABLES = (
     "sematik_oidc_states_v1",
@@ -351,6 +352,31 @@ def test_two_tenant_authentication_sessions_audit_and_rate_limit(pg):
         assert conn.execute(
             "SELECT COUNT(*) AS n FROM sematik_auth_events_v1"
         ).fetchone()["n"] == 0
+
+
+def test_two_tenant_control_events_and_cross_tenant_denial(pg):
+    from sematik.control import ControlEvent, EventKind, PostgresControlStore
+
+    control = PostgresControlStore(postgres_dsn=pg.app_dsn)
+    event_a = ControlEvent(
+        EventKind.EVIDENCE_ATTACHED,
+        subject=f"mapping:control-a-{pg.suffix}",
+        actor=pg.subject_a,
+        payload={"mapping_digest": f"map-a-{pg.suffix}", "stance": "SUPPORTS"},
+    )
+    event_b = ControlEvent(
+        EventKind.EVIDENCE_ATTACHED,
+        subject=f"mapping:control-b-{pg.suffix}",
+        actor=pg.subject_b,
+        payload={"mapping_digest": f"map-b-{pg.suffix}", "stance": "SUPPORTS"},
+    )
+    id_a = control.append(event_a, tenant_id=pg.tenant_a, issuer=pg.issuer, actor_id=pg.subject_a)
+    id_b = control.append(event_b, tenant_id=pg.tenant_b, issuer=pg.issuer, actor_id=pg.subject_b)
+
+    assert control.get(id_a, tenant_id=pg.tenant_a) is not None
+    assert control.get(id_a, tenant_id=pg.tenant_b) is None
+    assert control.get(id_b, tenant_id=pg.tenant_b) is not None
+    assert control.get(id_b, tenant_id=pg.tenant_a) is None
 
 
 def test_two_tenant_projects_documents_and_cross_tenant_denial(pg):
