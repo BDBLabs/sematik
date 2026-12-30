@@ -104,6 +104,13 @@ class ExecutionPayload(BaseModel):
     # Omitted only where the deployment is explicitly configured
     # single-namespace; otherwise required. No silent fallback.
     source_namespace: str | None = None
+    # P1.1: optional structural temporal scope. Maps TemporalContext
+    # dimension names (effective_date, transaction_date,
+    # system_recorded_date, observation_date, filing_date, period) to source
+    # row keys. Absent/blank values stay unknown and surface in the run
+    # report's temporal_uncertainty flags; declared-but-unparseable values
+    # reject the record (phase "temporal"), never default.
+    temporal_fields: dict[str, str] | None = None
 
 
 class TableData(BaseModel):
@@ -117,6 +124,23 @@ class TableData(BaseModel):
 # ---------------------------------------------------------------------------
 
 _RECONCILE_FIELDS = {"source_key", "target_key", "numeric_pairs"}
+
+
+def _temporal_hook(field_map: dict[str, str] | None):
+    """Build the runner's per-row temporal extractor, or None (P1.1).
+
+    Raises ``ValueError`` for dimension names outside the structural layer;
+    callers translate that into a 400 before any record is processed."""
+    if not field_map:
+        return None
+    from sematik.temporal import temporal_context_from_row, validate_temporal_field_map
+
+    validate_temporal_field_map(field_map)
+
+    def hook(row: dict[str, Any]):
+        return temporal_context_from_row(row, field_map)
+
+    return hook
 
 
 def _to_hypotheses(hs: list[HypothesisIn]) -> list[SemanticHypothesis]:
@@ -541,6 +565,10 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
         label="demo-in-memory",
         permitted_namespaces=_configured_identity_namespaces(),
     )
+    try:
+        temporal_of = _temporal_hook(payload.temporal_fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     m = to_mapping(payload.mapping)
     steps = [to_step(s) for s in payload.steps]
     try:
@@ -554,6 +582,7 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
                 source_system="api", source_record=str(r.get("_id", "?"))),
             identity_registry=identity_registry,
             source_namespace=source_namespace,
+            temporal_of=temporal_of,
             demo=True,
             golden=payload.golden,
             require_golden=payload.require_golden,
@@ -574,6 +603,8 @@ def demo_execute(payload: ExecutionPayload) -> dict[str, Any]:
         "identity_resolved": run.identity_resolved,
         "identity_details": run.identity_details,
         "identity_storage": "in-memory-non-durable",
+        "temporal_coverage": run.temporal_coverage,
+        "temporal_uncertainty": run.temporal_uncertainty,
     }
 
 
@@ -592,6 +623,10 @@ def execute(request: Request,
     # ADR-0024 §9.1 (D8): fail closed before any conversion work.
     source_namespace = _resolve_source_namespace(payload)
 
+    try:
+        temporal_of = _temporal_hook(payload.temporal_fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     steps = [to_step(s) for s in payload.steps]
     try:
         plan = compile_mapping(m, steps, demo=True)
@@ -634,6 +669,7 @@ def execute(request: Request,
             identity_registry=identity_registry,
             source_namespace=source_namespace,
             approval=token,
+            temporal_of=temporal_of,
             golden=payload.golden,
             require_golden=payload.require_golden,
         )
@@ -661,6 +697,8 @@ def execute(request: Request,
         "identity_registered": run.identity_registered,
         "identity_resolved": run.identity_resolved,
         "identity_details": run.identity_details,
+        "temporal_coverage": run.temporal_coverage,
+        "temporal_uncertainty": run.temporal_uncertainty,
     }
 
 

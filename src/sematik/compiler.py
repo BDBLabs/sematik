@@ -19,7 +19,7 @@ from typing import Any
 
 from .approval import VerifiedApproval, is_issued_token
 from .mapping import Mapping
-from .model import Assertion, DerivationStatus, Provenance
+from .model import Assertion, DerivationStatus, Provenance, TemporalContext
 
 
 class CompilationError(Exception):
@@ -483,7 +483,9 @@ def compile_mapping_to_sql(mapping: Mapping, steps: list[PlanStep], *,
 def assertion_from_plan_output(plan: TransformationPlan, target: dict[str, Any],
                                provenance: Provenance, mapping: Mapping, *,
                                target_field: str | None = None,
-                               canonical_identity: str = "") -> Assertion:
+                               canonical_identity: str = "",
+                               temporal: TemporalContext | None = None,
+                               authority: str = "") -> Assertion:
     """Wrap a converted target value as an assertion with lineage.
 
     The value is read by exact key (default: the plan's target artifact). A
@@ -492,7 +494,10 @@ def assertion_from_plan_output(plan: TransformationPlan, target: dict[str, Any],
 
     ``canonical_identity`` is the governed canonical entity identity bound by
     the identity registry (ADR-0024 §8); "" means no identity recorded — a
-    recorded state, never invented."""
+    recorded state, never invented. ``temporal`` carries the per-record
+    structural temporal context (P1.1); ``authority`` is the mapping's
+    level-6 authority statement, if any. An absent context is an honest
+    unknown surfaced by the run report, never invented."""
     key = target_field if target_field is not None else plan.target_artifact
     if key not in target:
         raise LineageError(
@@ -507,4 +512,6 @@ def assertion_from_plan_output(plan: TransformationPlan, target: dict[str, Any],
         transformation_history=(plan.mapping_digest, plan.digest()),
         validation_state="pending",
         canonical_identity=canonical_identity,
+        temporal=temporal if temporal is not None else TemporalContext(),
+        authority=authority,
     )

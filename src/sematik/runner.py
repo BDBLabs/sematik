@@ -25,7 +25,8 @@ from .compiler import (
 )
 from .identity import IdentityConflictError
 from .mapping import Mapping
-from .model import Assertion, Provenance
+from .model import Assertion, Provenance, TemporalContext
+from .temporal import temporal_coverage, temporal_uncertainty_flags
 
 
 def _digest(obj: Any) -> str:
@@ -61,6 +62,10 @@ class ConversionRun:
     identity_registered: int = 0
     identity_resolved: int = 0
     identity_details: list[dict[str, Any]] = field(default_factory=list)
+    # P1.1 structural temporal report (derived from assertions; not part of
+    # the manifest digest, which binds plan/outputs/exceptions/assertions).
+    temporal_coverage: dict[str, int] = field(default_factory=dict)
+    temporal_uncertainty: list[dict] = field(default_factory=list)
     golden: dict[str, Any] | None = None
     approval_digest: str = ""
 
@@ -105,6 +110,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                    provenance_of: Callable[[dict[str, Any]], Provenance | None],
                    identity_registry: Any = None,
                    source_namespace: str | None = None,
+                   temporal_of: Callable[[dict[str, Any]], TemporalContext | None] | None = None,
                    approval: Any = None,
                    demo: bool = False,
                    golden: list[dict[str, Any]] | None = None,
@@ -139,6 +145,8 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         if any(ch <= "\x1f" or ch == "\x7f" for ch in source_namespace):
             raise CompilationError(
                 "source_namespace must not contain NUL or control characters")
+    if temporal_of is not None and not callable(temporal_of):
+        raise CompilationError("temporal_of must be callable when provided")
     if require_golden:
         # The exact immutable plan proves itself against required evidence
         # BEFORE any source row converts — a failing anchor means the
@@ -153,6 +161,9 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
         plan_digest=plan.digest(),
         approval_digest=approval.approval_digest if approval is not None else "",
     )
+    # The mapping's level-6 authority statement, cited by every assertion
+    # (empty when the mapping records no authority level — never invented).
+    authority = mapping.authority_statement()
     source_hash = hashlib.sha256()
     identity_registered = 0
     identity_resolved = 0
@@ -232,6 +243,27 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 "decision_event_id": identity.decision_event_id,
                 "created": identity.created,
             }
+        # P1.1 structural temporal scope (ADR-0024 §9 ordering: provenance →
+        # identity → temporal → execute). A declared-but-unparseable value
+        # is a record-level integrity failure (reject, never default); an
+        # absent/blank value stays an honest unknown surfaced by the run
+        # report's uncertainty flags.
+        temporal = None
+        if temporal_of is not None:
+            try:
+                temporal = temporal_of(row)
+            except ValueError as e:
+                reject(rid, str(e), "temporal", provenance)
+                continue
+            except Exception as e:  # noqa: BLE001 - unexpected hook failure:
+                # reject the record, keep the batch; the reason names the type.
+                reject(
+                    rid,
+                    f"unexpected {type(e).__name__}: {str(e)[:200]}",
+                    "temporal",
+                    provenance,
+                )
+                continue
         try:
             out = plan.execute(row)
         except ConversionUngecognizable as e:
@@ -253,6 +285,7 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                 plan, out, provenance, mapping,
                 canonical_identity=(identity.canonical_entity_id
                                     if identity is not None else ""),
+                temporal=temporal, authority=authority,
             )
         except LineageError as e:
             reject(rid, str(e), "lineage", provenance)
@@ -274,6 +307,11 @@ def run_conversion(rows: Iterable[dict[str, Any]], plan: TransformationPlan,
                            "converted + rejected != total_records")
     run.identity_registered = identity_registered
     run.identity_resolved = identity_resolved
+    # P1.1: surface structural temporal coverage and uncertainty in the run
+    # report (previously an orphaned module — assertions always had zero
+    # temporal dimensions and nothing computed coverage/flags).
+    run.temporal_coverage = temporal_coverage(run.assertions)
+    run.temporal_uncertainty = temporal_uncertainty_flags(run.assertions)
     if golden is not None:
         from .golden import run_golden_records
         # With require_golden the same evidence already gated this run
