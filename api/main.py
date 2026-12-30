@@ -810,7 +810,11 @@ def fixture_legacy_parcels() -> list[dict[str, Any]]:
 
 @app.get("/api/v1/fixture/demo-mapping", dependencies=[Depends(require_action("discovery:analyze"))])
 def fixture_demo_mapping() -> dict[str, Any]:
-    """A fully-approved demo Mapping (mirrors demo.py) for UI prefilling."""
+    """Structurally complete synthetic demo Mapping (mirrors demo.py) for UI prefilling.
+
+    Approval-like fields (``approved_by``, ``approval_ref``) are non-authoritative
+    display metadata for the synthetic demo, never governance approval.
+    """
     return {
         "source_artifact": "LEGACYDB.PARCEL",
         "canonical_concept": "Assessment.Valuation[type=LAND+IMP].total",

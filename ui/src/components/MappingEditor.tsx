@@ -1,6 +1,7 @@
 // src/components/MappingEditor.tsx
 import React, { useRef, useState } from "react";
 import { mappingDigest, loadFixture } from "../api";
+import { readStructuralCheck, STRUCTURAL_CHECK_DISCLAIMER } from "../mappingStatus";
 import type { MappingIn, StepIn, Row } from "../api";
 
 interface Props {
@@ -11,47 +12,35 @@ interface Props {
   setSteps: (s: StepIn[]) => void;
 }
 
-const SEVEN_LEVELS = [
-  { level: 1, kind: "physical", label: "Physical source" },
-  { level: 2, kind: "semantic", label: "Semantic meaning" },
-  { level: 3, kind: "canonical", label: "Canonical concept" },
-  { level: 4, kind: "context", label: "Context" },
-  { level: 5, kind: "temporal", label: "Temporal" },
-  { level: 6, kind: "authority", label: "Authority" },
-  { level: 7, kind: "target", label: "Target artifact" },
-];
+type StructuralStatus = "idle" | "checking" | "complete" | "incomplete" | "error";
 
-type ApprovalStatus = "idle" | "checking" | "approved" | "rejected" | "error";
-
-interface ApprovalState {
-  status: ApprovalStatus;
+interface StructuralState {
+  status: StructuralStatus;
   problems: string[];
   digest: string | null;
-  complete: boolean | null;
   error: string | null;
 }
 
-const IDLE_APPROVAL: ApprovalState = {
+const IDLE_STRUCTURAL: StructuralState = {
   status: "idle",
   problems: [],
   digest: null,
-  complete: null,
   error: null,
 };
 
-export default function MappingEditor({ rows, mapping, setMapping, steps, setSteps }: Props) {
+export default function MappingEditor({ mapping, setMapping, steps, setSteps }: Props) {
   const [loading, setLoading] = useState(false);
-  const [approval, setApproval] = useState<ApprovalState>(IDLE_APPROVAL);
-  const approvalRequest = useRef(0);
+  const [structural, setStructural] = useState<StructuralState>(IDLE_STRUCTURAL);
+  const structuralRequest = useRef(0);
 
-  const invalidateApproval = () => {
-    approvalRequest.current += 1;
-    setApproval(IDLE_APPROVAL);
+  const invalidateStructural = () => {
+    structuralRequest.current += 1;
+    setStructural(IDLE_STRUCTURAL);
   };
 
   const loadDemo = async () => {
     setLoading(true);
-    invalidateApproval();
+    invalidateStructural();
     try {
       const m = await loadFixture("demo-mapping") as any;
       setMapping(m);
@@ -66,8 +55,8 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
 
   const updateMapping = (patch: Partial<MappingIn>) => {
     setMapping({ source_artifact: "", canonical_concept: "", ...(mapping || {}), ...patch });
-    // Any edit changes the mapping content, so a previous approval result is stale.
-    invalidateApproval();
+    // Any edit changes the mapping content, so a previous structural result is stale.
+    invalidateStructural();
   };
 
   const updateLevel = (i: number, field: string, value: string) => {
@@ -84,29 +73,26 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
     updateMapping({ levels });
   };
 
-  const checkApproval = async () => {
-    if (!mapping || approval.status === "checking") return;
-    const requestId = ++approvalRequest.current;
-    setApproval({ ...IDLE_APPROVAL, status: "checking" });
+  const checkStructural = async () => {
+    if (!mapping || structural.status === "checking") return;
+    const requestId = ++structuralRequest.current;
+    setStructural({ ...IDLE_STRUCTURAL, status: "checking" });
     try {
-      // The API owns approval policy (§13, ADR-0008); the UI never decides it locally.
+      // The API owns structural checks; this result is never governance approval.
       const result = await mappingDigest(mapping);
-      if (requestId !== approvalRequest.current) return; // mapping changed mid-check
-      const problems = Array.isArray(result.approval_problems)
-        ? result.approval_problems.filter((p): p is string => typeof p === "string")
-        : [];
-      const approved = result.approved === true;
-      setApproval({
-        status: approved ? "approved" : "rejected",
-        problems: approved ? [] : problems.length > 0 ? problems : ["Approval check returned no reason"],
-        digest: typeof result.digest === "string" ? result.digest : null,
-        complete: typeof result.complete === "boolean" ? result.complete : null,
+      if (requestId !== structuralRequest.current) return; // mapping changed mid-check
+      const check = readStructuralCheck(result);
+      if (!check) throw new Error("Mapping digest response did not include structural completeness fields.");
+      setStructural({
+        status: check.kind,
+        problems: check.problems.length > 0 ? check.problems : check.kind === "incomplete" ? ["Structural check returned no reason"] : [],
+        digest: check.digest || null,
         error: null,
       });
     } catch (e: unknown) {
-      if (requestId !== approvalRequest.current) return;
-      setApproval({
-        ...IDLE_APPROVAL,
+      if (requestId !== structuralRequest.current) return;
+      setStructural({
+        ...IDLE_STRUCTURAL,
         status: "error",
         error: e instanceof Error ? e.message : String(e),
       });
@@ -119,17 +105,17 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
         <h2 className="text-lg font-semibold">Mapping Editor</h2>
         <button onClick={loadDemo} disabled={loading}
           className="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700">
-          {loading ? "Loading…" : "Load demo mapping (7 levels, approved)"}
+          {loading ? "Loading…" : "Load synthetic demo mapping (unverified)"}
         </button>
         <p className="text-sm text-slate-400">
-          Or build manually — fill out the form below.
+          Or build manually — fill out the form below. Demo fixtures are synthetic and unverified; their approval-like labels are not governance approval.
         </p>
-        <button onClick={checkApproval} disabled={!mapping}
+        <button onClick={checkStructural} disabled={!mapping}
           className="px-4 py-2 bg-blue-600 rounded opacity-50 cursor-not-allowed">
-          Check approval status
+          Check structural completeness
         </button>
         <p className="text-sm text-slate-400">
-          Load or build a mapping to enable the approval check.
+          Load or build a mapping to enable the structural completeness check.
         </p>
       </div>
     );
@@ -141,9 +127,15 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
         <h2 className="text-lg font-semibold">Mapping Editor (§13)</h2>
         <button onClick={loadDemo} disabled={loading}
           className="px-3 py-1 bg-slate-700 rounded hover:bg-slate-600 text-sm">
-          Reset to demo
+          Reset to synthetic demo
         </button>
       </div>
+
+      {(mapping.approved_by || mapping.approval_ref) && (
+        <p role="note" className="rounded border border-amber-700/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+          Display-only demo labels (not governance approval): approved_by={mapping.approved_by || "—"}, approval_ref={mapping.approval_ref || "—"}.
+        </p>
+      )}
 
       {/* Core fields */}
       <div className="grid grid-cols-2 gap-4">
@@ -165,21 +157,13 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
           className="bg-slate-800 border border-slate-700 rounded px-3 py-2" />
       </div>
 
-      {/* Approval fields */}
+      {/* Non-authoritative mapping metadata (approval-by fields are never editable here) */}
       <div className="grid grid-cols-2 gap-4">
-        <input type="text" placeholder="Approved by"
-          value={mapping.approved_by || ""}
-          onChange={(e) => updateMapping({ approved_by: e.target.value })}
-          className="bg-slate-800 border border-slate-700 rounded px-3 py-2" />
-        <input type="text" placeholder="Approval ref"
-          value={mapping.approval_ref || ""}
-          onChange={(e) => updateMapping({ approval_ref: e.target.value })}
-          className="bg-slate-800 border border-slate-700 rounded px-3 py-2" />
-        <input type="text" placeholder="Evidence refs (comma-separated)"
+        <input type="text" placeholder="Evidence refs (comma-separated, structural only)"
           value={(mapping.evidence_refs || []).join(", ")}
           onChange={(e) => updateMapping({ evidence_refs: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })}
           className="bg-slate-800 border border-slate-700 rounded px-3 py-2" />
-        <input type="text" placeholder="Golden plan digest"
+        <input type="text" placeholder="Golden plan digest (structural input only)"
           value={mapping.golden_plan_digest || ""}
           onChange={(e) => updateMapping({ golden_plan_digest: e.target.value })}
           className="bg-slate-800 border border-slate-700 rounded px-3 py-2" />
@@ -245,48 +229,47 @@ export default function MappingEditor({ rows, mapping, setMapping, steps, setSte
         </div>
       </div>
 
-      {/* Approval gate — authoritative result from the API, never local guesswork */}
+      {/* Structural completeness — never governance approval */}
       <section className="border border-slate-700 rounded p-3 space-y-2">
+        <h3 className="font-medium">Structural completeness check (not approval)</h3>
+        <p className="text-sm text-slate-400">{STRUCTURAL_CHECK_DISCLAIMER}</p>
         <div className="flex items-center gap-3 flex-wrap">
           <button
-            onClick={checkApproval}
-            disabled={!mapping || approval.status === "checking"}
-            aria-busy={approval.status === "checking"}
+            onClick={checkStructural}
+            disabled={!mapping || structural.status === "checking"}
+            aria-busy={structural.status === "checking"}
             className="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700 disabled:opacity-50"
           >
-            {approval.status === "checking"
-              ? "Checking approval…"
-              : approval.status === "idle"
-                ? "Check approval status"
-                : "Re-check approval"}
+            {structural.status === "checking"
+              ? "Checking structural completeness…"
+              : structural.status === "idle"
+                ? "Check structural completeness"
+                : "Re-check structural completeness"}
           </button>
-          {approval.status === "approved" && (
-            <span role="status" className="text-sm text-green-400">
-              Approved{approval.digest ? ` — digest ${approval.digest.slice(0, 12)}…` : ""}
+          {structural.status === "complete" && (
+            <span role="status" className="text-sm text-teal-300">
+              Structurally complete — not governance approval{structural.digest ? ` — digest ${structural.digest.slice(0, 12)}…` : ""}
             </span>
           )}
-          {approval.status === "rejected" && (
+          {structural.status === "incomplete" && (
             <span role="status" className="text-sm text-red-400">
-              Not approved — resolve the problems below before compiling or executing.
+              Structural problems found — not compilable until resolved.
             </span>
           )}
-          {approval.status === "error" && (
-            <span role="alert" className="text-sm text-red-400">Approval check failed.</span>
+          {structural.status === "error" && (
+            <span role="alert" className="text-sm text-red-400">Structural check failed.</span>
           )}
         </div>
 
-        {approval.status === "rejected" && (
+        {structural.status === "incomplete" && (
           <ul role="alert" className="text-sm text-red-300 space-y-1">
-            {approval.problems.map((p, i) => <li key={i}>• {p}</li>)}
+            {structural.problems.map((p, i) => <li key={i}>• {p}</li>)}
           </ul>
         )}
-        {approval.status === "error" && approval.error && (
+        {structural.status === "error" && structural.error && (
           <pre role="alert" className="bg-red-900/30 border border-red-700 rounded p-2 text-sm text-red-300 overflow-x-auto">
-            {approval.error}
+            {structural.error}
           </pre>
-        )}
-        {approval.complete === false && (
-          <p className="text-sm text-amber-400">Seven semantic levels are not complete.</p>
         )}
       </section>
     </div>

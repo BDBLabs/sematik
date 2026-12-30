@@ -190,7 +190,7 @@ export default function App() {
           {tab === "analysis" && <Analysis auth={auth} />}
 
           {tab === "advanced" && <div className="space-y-5">
-            <header><p className="text-xs uppercase tracking-widest text-teal-300">Advanced conversion</p><h2 className="text-3xl font-semibold mt-2">Conversion engineering tools</h2><p className="text-sm text-slate-400">These tools require a configured server identity provider for governed actions. API reachability does not imply authorization. Conversion tools are unchanged from the previous UI.</p></header>
+            <header><p className="text-xs uppercase tracking-widest text-teal-300">Advanced conversion</p><h2 className="text-3xl font-semibold mt-2">Conversion engineering tools</h2><p className="text-sm text-slate-400">These tools require a configured server identity provider. API reachability does not imply authorization. Compile and execute here use explicitly unverified demo routes with synthetic data (<code>demo-unverified</code>); governed conversion requires a server-recorded Control approval and is not available from this screen yet.</p></header>
             <div className="work-subnav" role="tablist" aria-label="Advanced conversion tools">
               {ADVANCED_NAV.map((t) => (
                 <button key={t.id} role="tab" aria-selected={advancedTab === t.id} title={t.desc} onClick={() => setAdvancedTab(t.id)} className={`work-nav-sub ${advancedTab === t.id ? "work-nav-sub-active" : ""}`}>{t.label}</button>
