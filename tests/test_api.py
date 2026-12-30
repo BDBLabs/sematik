@@ -526,3 +526,18 @@ def test_demo_execute_invalid_temporal_dimension_rejected(rows):
     r = _demo_execution(rows, temporal_fields={"birth_date": "eff"})
     assert r.status_code == 400
     assert "unknown temporal dimension" in r.json()["detail"]
+
+
+def test_whitespace_database_url_fails_closed_503(monkeypatch):
+    """#76 N4 (post-merge): a whitespace-only SEMATIK_PROJECT_DATABASE_URL is
+    unconfigured, not a broken store: the governed routes fail closed with
+    503 "not configured", never an unhandled 500 from store construction."""
+    monkeypatch.setenv("SEMATIK_PROJECT_DATABASE_URL", "   ")
+    m = client.get("/api/v1/fixture/demo-mapping").json()
+    steps = client.get("/api/v1/fixture/demo-steps").json()
+    copy_steps = [step for step in steps if step["op"] == "copy"]
+    r = client.post("/api/v1/compile", json={
+        "mapping": m, "steps": copy_steps, "approval_id": "a" * 64,
+    })
+    assert r.status_code == 503
+    assert r.json()["detail"] == "governed control-store resolution is not configured"

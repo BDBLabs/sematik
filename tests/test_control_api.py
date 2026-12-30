@@ -12,6 +12,7 @@ FastAPI dependency override; production resolution accepts PostgreSQL only.
 from __future__ import annotations
 
 import hashlib
+import logging
 import pathlib
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar
@@ -1096,3 +1097,127 @@ def test_governed_routes_return_no_store(control_client):
     )
     assert executed.status_code == 200, executed.text
     assert executed.headers.get("cache-control") == "no-store"
+
+
+# ---------------------------------------------------------------------------
+# Post-merge LOW/NOTE follow-ups (2026-12-30): recorded review findings
+# ---------------------------------------------------------------------------
+
+
+def test_governed_error_responses_carry_no_store(control_client):
+    """F4 (post-merge): governed-route ERROR responses carry Cache-Control:
+    no-store, not just success paths (ADR-0023 §3)."""
+    client = control_client
+    body = {"mapping": _mapping_payload(), "steps": COPY_STEPS}
+
+    r = _post(client, "/api/v1/compile", "analyst-a", json=body)
+    assert r.status_code == 400, r.text
+    assert r.headers.get("cache-control") == "no-store"
+
+    r = _post(client, "/api/v1/compile", "analyst-a",
+              json={**body, "approval_id": "a" * 64})
+    assert r.status_code == 403, r.text
+    assert r.headers.get("cache-control") == "no-store"
+
+    r = _post(client, "/api/v1/compile-sql", "analyst-a",
+              json={**body, "source_table": "legacy_parcel"})
+    assert r.status_code == 400, r.text
+    assert r.headers.get("cache-control") == "no-store"
+
+
+def test_mis_artifact_supports_evidence_does_not_deadlock_approval(control_client):
+    """N1 (post-merge): a SUPPORTS evidence event about a DIFFERENT artifact
+    (same mapping digest) can neither be listed (the listing check rejects a
+    mismatched artifact) nor omitted (discovery demanded it) — permanently
+    deadlocking approval. Discovery is artifact-scoped; the event remains
+    enforced in its own artifact's context, and listing it is still rejected."""
+    client = control_client
+    digest = _mapping_digest(client)
+    support = _create_evidence(client, digest)
+    support_id = support.json()["event_id"]
+    contradiction = _create_evidence(
+        client, digest, stance="CONTRADICTS", content_digest=CONTRADICTION_DIGEST)
+    contradiction_id = contradiction.json()["event_id"]
+    mis = _create_evidence(client, digest, content_digest="c" * 64,
+                           artifact="WRONG.ARTIFACT")
+    mis_id = mis.json()["event_id"]
+
+    question = _raise_question(client, digest)
+    resolved = _resolve_question(
+        client, question.json()["event_id"], cited_evidence_ids=[contradiction_id])
+    resolved_id = resolved.json()["event_id"]
+    plan = _python_plan()
+    golden = _create_golden(client, plan)
+    golden_id = golden.json()["event_id"]
+
+    ok = _create_approval(
+        client, plan, golden_run_id=golden_id,
+        evidence_ids=[support_id, contradiction_id],
+        resolved_question_ids=[resolved_id])
+    assert ok.status_code == 201, ok.text
+
+    bad = _create_approval(
+        client, plan, golden_run_id=golden_id,
+        evidence_ids=[support_id, contradiction_id, mis_id],
+        resolved_question_ids=[resolved_id])
+    assert bad.status_code == 409, bad.text
+    assert "unrelated to artifact" in bad.text
+
+
+def test_mis_artifact_contradicts_evidence_does_not_deadlock_approval(control_client):
+    """N1 twin (post-merge): a CONTRADICTS event about a DIFFERENT artifact
+    can neither be cited (question resolution validates the cited artifact,
+    api/control.py) nor omitted (discovery demanded citation). Artifact-
+    scoped discovery resolves the deadlock without weakening well-formed
+    enforcement (the correct-artifact CONTRADICTS is still cited here)."""
+    client = control_client
+    digest = _mapping_digest(client)
+    support = _create_evidence(client, digest)
+    support_id = support.json()["event_id"]
+    contradiction = _create_evidence(
+        client, digest, stance="CONTRADICTS", content_digest=CONTRADICTION_DIGEST)
+    contradiction_id = contradiction.json()["event_id"]
+    _create_evidence(client, digest, stance="CONTRADICTS",
+                     content_digest="d" * 64, artifact="WRONG.ARTIFACT")
+
+    question = _raise_question(client, digest)
+    resolved = _resolve_question(
+        client, question.json()["event_id"], cited_evidence_ids=[contradiction_id])
+    resolved_id = resolved.json()["event_id"]
+    plan = _python_plan()
+    golden = _create_golden(client, plan)
+    golden_id = golden.json()["event_id"]
+
+    ok = _create_approval(
+        client, plan, golden_run_id=golden_id,
+        evidence_ids=[support_id, contradiction_id],
+        resolved_question_ids=[resolved_id])
+    assert ok.status_code == 201, ok.text
+
+
+def test_compile_sql_structurally_incomplete_mapping_is_400(control_client):
+    """N2 (post-merge): /api/v1/compile-sql returns 400 for a structurally
+    incomplete mapping (DTO-valid: no version, no levels, no evidence refs),
+    never an unhandled 500."""
+    client = control_client
+    m = _mapping_payload()
+    m["levels"] = []
+    m["version"] = ""
+    m["evidence_refs"] = []
+    r = _post(client, "/api/v1/compile-sql", "analyst-a", json={
+        "mapping": m, "steps": COPY_STEPS, "source_table": "legacy_parcel",
+        "approval_id": "a" * 64,
+    })
+    assert r.status_code == 400, r.text
+
+
+def test_governed_request_audits_allow_once(control_client, caplog):
+    """#76 N1 (post-merge): a governed request evaluates authorization once —
+    exactly one result=allow audit record. The decorator's require_action and
+    the principal parameter previously both evaluated, double-auditing."""
+    client = control_client
+    caplog.set_level(logging.INFO, logger="sematik.authorization")
+    r = _post(client, "/api/v1/compile", "analyst-a",
+              json={"mapping": _mapping_payload(), "steps": COPY_STEPS})
+    assert r.status_code == 400, r.text  # missing approval_id; authz passed
+    assert caplog.text.count("result=allow") == 1, caplog.text

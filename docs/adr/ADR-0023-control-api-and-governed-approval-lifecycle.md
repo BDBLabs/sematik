@@ -103,6 +103,14 @@ compilation or execution. Request-shape validation (missing `approval_id`) is
 still a 400 before store resolution; a configured-but-unavailable store fails
 closed with 503.
 
+**Implementation note (post-merge N3, 2026-12-30):** `approval_id` is
+supplied in the request body: a `Body` field on `/api/v1/compile` and
+`/api/v1/compile-sql`, and a field of the `ExecutionPayload` body on
+`/api/v1/execute`. An earlier increment accepted it as a query parameter; it
+moved to the body so the identifier travels with the bound payload it
+verifies. Callers on the old query contract must migrate — a query-only
+`approval_id` is rejected with 400.
+
 ## Consequences and limits
 
 - Governed approval lifecycle is now observable and testable through the API

@@ -805,6 +805,16 @@ def approval_event_problems(
                 f"contradicting evidence {eid} is not cited by a resolved question"
             )
 
+    # Discovery is scoped to evidence whose payload artifact matches the
+    # approval's artifact (post-merge N1): evidence about a different
+    # artifact — or malformed evidence without one — can neither be listed
+    # (the listing check rejects a mismatched artifact) nor cited (question
+    # resolution validates the cited evidence's artifact binding), so
+    # requiring it here would permanently deadlock this approval with no
+    # remediation path. Such evidence is instead enforced in the context of
+    # its own artifact, whose discovery scans the same mapping subjects.
+    # Well-formed evidence for this artifact remains fully enforced.
+    #
     # Discover all contradicting evidence for this mapping, including evidence
     # omitted from the approval's evidence_ids list.
     for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
@@ -814,6 +824,7 @@ def approval_event_problems(
                 evidence is not None
                 and evidence.kind == EventKind.EVIDENCE_ATTACHED
                 and str(evidence.payload.get("stance", "")).upper() == "CONTRADICTS"
+                and evidence.payload.get("artifact") == artifact
                 and eid not in cited_evidence_ids
             ):
                 problems.append(
@@ -821,7 +832,10 @@ def approval_event_problems(
                 )
 
     # Discover all supporting evidence for this mapping and ensure it is
-    # listed in the approval's evidence_ids.
+    # listed in the approval's evidence_ids. Artifact-scoped per the N1
+    # rationale above: a mis-artifact (or artifact-less) SUPPORTS event
+    # belongs to its own artifact's evidence space and must not deadlock
+    # this approval.
     listed_evidence_ids = set(event.evidence_ids)
     for subject_id in (f"mapping:{event.mapping_digest}", event.mapping_digest, artifact, f"artifact:{artifact}"):
         for eid in store.resolve_subject(subject_id):
@@ -830,6 +844,7 @@ def approval_event_problems(
                 evidence is not None
                 and evidence.kind == EventKind.EVIDENCE_ATTACHED
                 and str(evidence.payload.get("stance", "")).upper() == "SUPPORTS"
+                and evidence.payload.get("artifact") == artifact
                 and eid not in listed_evidence_ids
             ):
                 problems.append(
