@@ -52,15 +52,19 @@ What already exists and is reused unchanged:
 A new event kind `RUN_RECORDED` (subject `run:{run_id}`), appended to the
 existing tenant-scoped ledger, carries the run's governance-relevant metadata:
 
-- `run_id` (server-generated, collision-resistant), `mapping_digest`,
-  `plan_digest`, `source_snapshot`, `source_digest`, `manifest_hash`
+- `run_id` (server-generated, collision-resistant), `mapping_digest` (the
+  mapping's digest — `ConversionRun.mapping_version`), `plan_digest`,
+  `source_snapshot`, `source_digest`, `manifest_hash`
 - counts: `total_records`, `converted`, `rejected`
 - approval binding: `approval_id`, `approval_digest`, `policy_id`
 - identity report: `identity_registered`, `identity_resolved`, and a reference
   to the run's identity details (§2)
-- temporal report: `temporal_coverage` (dimension → count) and the uncertainty
-  flag count
-- `recorded_at` (store clock), `actor`, `mode`
+- temporal report: `temporal_coverage` (dimension → count) and
+  `temporal_uncertainty` (the list itself; field parity with `ConversionRun`
+  is a Validation gate — review F3)
+- `recorded_at` (per existing `ControlEvent` semantics — the recorded
+  timestamp persisted verbatim; a store-clock binding is a noted follow-up,
+  review F3), `actor`, `mode`
 
 Only governed runs are recorded. Demo routes never inject a recorder and never
 emit `RUN_RECORDED` — demo output is never represented as a durable artifact
@@ -71,8 +75,10 @@ isolation and existing query capabilities; it introduces no new trust model.
 
 Per-record data is too voluminous and too sensitive for governance events. An
 interim `sematik_run_artifacts_v1` table (migration `0002`; tenant RLS,
-append-only trigger parity with the events table, keyed by `run_id`, per-run
-size cap enforced fail-closed) retains:
+append-only trigger parity with the events table, composite primary key
+`(tenant_id, run_id)` matching the events table's PK pattern — defense in
+depth beyond RLS, review F5 — per-run size cap enforced fail-closed)
+retains:
 
 - exceptions (low volume, audit-critical) — always
 - identity details (ADR-0024 §9 reporting) — always
@@ -96,17 +102,44 @@ retried run re-converts deterministically (same plan + rows ⇒ identical
 which is why the manifest hash binds content and §5 documents the dedupe
 follow-up.
 
+Atomicity (review F1): the `RUN_RECORDED` event and its artifact rows commit
+in a single transaction on the tenant-scoped connection (reusing the
+`decision_transaction` capability) — a RunRecord never references a missing
+payload, and orphan artifacts never exist. Partial-write rollback is a test
+gate (§Validation).
+
+Error distinction (review F2): cap-exceeded is deterministic (it fails
+identically on every retry); the implementation must distinguish it from a
+transient store outage in the error classification (a distinct non-retryable
+marker), so HTTP 503 retry semantics do not drive retry loops on an unfixable
+payload. The exact status/code choice lands with D2 ratification.
+
 ### 4. Evidence-graph persistence
 
 Assertions persist per run with stable IDs (`{run_id}:{record_index}`), each
 binding: its `assertion-fingerprint-v2` value, provenance ref,
 `canonical_entity_id` (via the identity ledger), temporal context, authority
-statement, and evidence `content_digest` references. This closes the graph:
-assertion ↔ evidence ↔ identity ↔ question resolution ↔ approval, all
-tenant-scoped and queryable by digest/subject through existing store
-capabilities. A run/evidence-graph read HTTP API is explicitly out of scope
-here — persist first; the query surface is a separate increment (scope
-discipline per the owner directive pattern on PR #81).
+statement, and evidence `content_digest` references.
+
+Evidence-binding carrier (review F6): `Assertion`/`Provenance` carry no
+evidence reference today, so assertion rows derive evidence references at
+recording time by joining the run's mapping digest and artifact against the
+existing evidence events (`EvidenceAttached` payloads under the mapping/
+artifact subjects). Evidence attached AFTER the run is recorded is not
+retro-bound to that run's assertions — run records are immutable; later
+evidence flows through the governance events and is bound at the next run.
+The implementation increment defines the exact join and tests both the
+binding and the post-run-attachment behavior.
+
+This closes the graph: assertion ↔ evidence ↔ identity ↔ question resolution
+↔ approval, all tenant-scoped. Queryability is subject-keyed through existing
+store capabilities (`resolve_subject`); there is no digest-indexed query
+today, and `events_of_kind` remains rebuild-only per ADR-0024 §10.12 — any
+digest-indexed or cross-subject query path belongs to the deferred read
+increment, which must record that decision before use (review F4). A run/
+evidence-graph read HTTP API is explicitly out of scope here — persist first;
+the query surface is a separate increment (scope discipline per the owner
+directive pattern on PR #81).
 
 ### 5. Run identity (D4 recommendation: start simple, document)
 
@@ -144,8 +177,9 @@ fail-closed conversion path in any way).
 ## Validation
 
 - Fake-store tier: recording contract, demo-never-records, recorder-failure
-  paths (503), size-cap enforcement, tenant scoping, RunRecord field parity
-  with `ConversionRun`.
+  paths (503), size-cap enforcement, partial-write rollback atomicity (the
+  event and artifact rows commit or neither persists — review F1), tenant
+  scoping, RunRecord field parity with `ConversionRun`.
 - DSN-gated PostgreSQL tier: real RLS isolation (cross-tenant run reads and
   artifact reads impossible), append-only trigger coverage for the artifacts
   table, parallel runs (distinct `run_id`s, no contention), manifest-hash
